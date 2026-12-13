@@ -1524,7 +1524,7 @@
     </div>
     <div id="login-form" class="auth-form" style="display: none;">
      <h3 style="text-align: center; margin-bottom: 10px;">Connexion</h3>
-     <input type="text" id="login-username" class="auth-input" placeholder="Nom d'utilisateur"> <input type="password" id="login-password" class="auth-input" placeholder="Mot de passe">
+     <input type="email" id="login-email" class="auth-input" placeholder="Adresse email" autocomplete="email"> <input type="password" id="login-password" class="auth-input" placeholder="Mot de passe">
      <button class="auth-btn" onclick="login()">Se connecter</button>
      <div class="auth-switch" onclick="toggleAuthMode(true)">
       Pas de compte ? <span>Créer un compte</span>
@@ -1893,6 +1893,7 @@
     </button>
    </div>
   </div>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script>
         let usersDB = {};
         let currentUser = null;
@@ -1921,14 +1922,12 @@
         let hypeePurchaseRequests = [];
         let hypeePurchaseRequestSeq = 0;
 
-        // Compte admin direct, code fixe intégré (aucune configuration)
+        // Compte admin : le rôle vient désormais de Supabase (colonne profiles.is_admin), plus de mot de passe dans le code
         const ADMIN_USERNAME = 'admin';
-        const ADMIN_PASSWORD = 'Hypie@2026';
         usersDB[ADMIN_USERNAME] = {
             fullname: 'Administrateur HYPIE',
             username: ADMIN_USERNAME,
             email: 'admin@hypie.app',
-            password: ADMIN_PASSWORD,
             isAdmin: true,
             avatarUrl: null,
             coverUrl: null,
@@ -2060,11 +2059,28 @@
             document.getElementById('login-form').style.display = isRegister ? 'none' : 'flex';
         }
 
-        function register() {
+        // ===== SUPABASE =====
+        const SUPABASE_URL = 'https://TON-PROJET.supabase.co';   // <- à remplacer
+        const SUPABASE_ANON_KEY = 'TA_CLE_ANON';                  // <- clé anon / publishable (jamais la clé service_role)
+        const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+        function authErrorMsg(error) {
+            const m = (error && error.message) || '';
+            if (m.includes('Database error')) return "Nom d'utilisateur déjà pris !";
+            if (m.includes('Invalid login credentials')) return "Identifiants incorrects !";
+            if (m.includes('Email not confirmed')) return "Confirme d'abord ton email (lien reçu par mail).";
+            if (m.includes('already registered')) return "Cet email est déjà utilisé.";
+            if (m.includes('at least')) return "Mot de passe : 6 caractères minimum.";
+            if (m.includes('rate limit')) return "Trop de tentatives, réessaie dans quelques minutes.";
+            if (m.includes('fetch')) return "Connexion impossible, vérifie ta connexion internet.";
+            return m || "Une erreur est survenue.";
+        }
+
+        async function register() {
             const fullname = document.getElementById('reg-fullname').value.trim();
             let username = document.getElementById('reg-username').value.trim();
             const email = document.getElementById('reg-email').value.trim();
-            const password = document.getElementById('reg-password').value.trim();
+            const password = document.getElementById('reg-password').value;
 
             if (!fullname || !username || !email || !password) {
                 showToast("Veuillez remplir tous les champs !");
@@ -2078,47 +2094,93 @@
                 return;
             }
 
-            if (usersDB[username]) {
-                showToast("Nom d'utilisateur déjà pris !");
+            if (password.length < 6) {
+                showToast("Mot de passe : 6 caractères minimum.");
                 return;
             }
 
-            usersDB[username] = {
-                fullname: fullname,
-                username: username,
-                email: email,
-                password: password,
-                avatarUrl: null,
-                coverUrl: null,
-                balance: 0.000000000,
-                followers: [],
-                following: []
-            };
+            const { data, error } = await sb.auth.signUp({
+                email,
+                password,
+                options: { data: { username, full_name: fullname } }
+            });
 
-            currentUser = usersDB[username];
-            initUserSession();
+            if (error) {
+                showToast(authErrorMsg(error));
+                return;
+            }
+
+            // Confirmation par email activée : pas de session immédiate
+            if (!data.session) {
+                showToast("Compte créé ! Confirme ton email puis connecte-toi.");
+                toggleAuthMode(false);
+                return;
+            }
             showToast("Compte créé avec succès !");
+            // la suite est gérée par onAuthStateChange
         }
 
-        function login() {
-            let username = document.getElementById('login-username').value.trim();
-            const password = document.getElementById('login-password').value.trim();
+        async function login() {
+            const email = document.getElementById('login-email').value.trim();
+            const password = document.getElementById('login-password').value;
 
-            if (username.startsWith('@')) username = username.substring(1);
+            if (!email || !password) {
+                showToast("Saisis ton email et ton mot de passe.");
+                return;
+            }
 
-            if (usersDB[username] && usersDB[username].password === password && usersDB[username].banned) {
+            const { error } = await sb.auth.signInWithPassword({ email, password });
+            if (error) {
+                showToast(authErrorMsg(error));
+                return;
+            }
+            // la suite est gérée par onAuthStateChange
+        }
+
+        async function startSessionFromSupabase(authUser) {
+            if (currentUser && currentUser.authId === authUser.id) return;
+
+            const { data: profil, error } = await sb
+                .from('profiles').select('*').eq('id', authUser.id).single();
+
+            if (error || !profil) {
+                showToast("Profil introuvable.");
+                await sb.auth.signOut();
+                return;
+            }
+
+            if (profil.status === 'banned') {
+                await sb.auth.signOut();
                 showToast("Ce compte a été banni par l'administrateur.");
                 return;
             }
 
-            if (usersDB[username] && usersDB[username].password === password) {
-                currentUser = usersDB[username];
-                initUserSession();
-                showToast("Bienvenue !");
-            } else {
-                showToast("Identifiants incorrects !");
-            }
+            const existing = usersDB[profil.username] || {};
+            const u = Object.assign(
+                { balance: 0.000000000, followers: [], following: [], openChats: [], seenNov: [] },
+                existing,
+                {
+                    authId: authUser.id,
+                    fullname: profil.full_name || profil.username,
+                    username: profil.username,
+                    email: authUser.email,
+                    avatarUrl: profil.avatar_url || existing.avatarUrl || null,
+                    coverUrl: existing.coverUrl || null,
+                    isAdmin: profil.is_admin === true
+                }
+            );
+            usersDB[u.username] = u;
+            currentUser = u;
+            initUserSession();
+            showToast("Bienvenue !");
         }
+
+        sb.auth.onAuthStateChange((event, session) => {
+            if (session && session.user) {
+                // setTimeout : évite d'appeler Supabase dans le callback d'auth
+                setTimeout(() => startSessionFromSupabase(session.user), 0);
+            }
+        });
 
         function initUserSession() {
             document.getElementById('auth-screen').style.display = 'none';
@@ -2152,10 +2214,11 @@
             renderPurchaseHistory();
         }
 
-        function logout() {
+        async function logout() {
             if (currentUser) {
                 currentUser.balance = currentHypeeBalance;
             }
+            try { await sb.auth.signOut(); } catch (e) { console.error(e); }
             currentUser = null;
             displayedUser = null;
             pauseAllFeedVideos();
