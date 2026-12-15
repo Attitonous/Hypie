@@ -2122,7 +2122,7 @@
                     followers: [], following: [], openChats: [], seenNov: []
                 };
                 return {
-                    id: row.id, username, description: row.caption || '',
+                    id: row.id, createdAt: row.created_at, username, description: row.caption || '',
                     videoUrl: media.media_url || '', challengeTitle: null,
                     likes: 0, likedBy: [], comments: commentsByPost[row.id] || []
                 };
@@ -2560,6 +2560,8 @@
 
         async function compressHypieVideo(file, options = {}) {
             if (!file || !file.type.startsWith('video/')) return file;
+            // Au-delà de 25 Mo, on n'essaie pas de recompresser (risque de crash mémoire sur mobile)
+            if (file.size > 25 * 1024 * 1024) return file;
             // La conversion dépend du support MediaRecorder du navigateur. En cas d'échec,
             // le fichier original est conservé pour éviter de bloquer la publication.
             if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) return file;
@@ -2604,7 +2606,11 @@
                 recorder.start(250);
                 await video.play();
                 draw();
-                await new Promise(resolve => { video.onended = resolve; });
+                const maxWaitMs = ((isFinite(video.duration) ? video.duration : 60) + 5) * 1000;
+                await Promise.race([
+                    new Promise(resolve => { video.onended = resolve; }),
+                    new Promise(resolve => setTimeout(resolve, maxWaitMs))
+                ]);
                 if (raf) cancelAnimationFrame(raf);
                 recorder.stop();
                 const blob = await finished;
@@ -3158,7 +3164,7 @@
 
             const userTodayPosts = posts.filter(p => {
                 if (p.username !== currentUser.username) return false;
-                const postDate = new Date(p.id);
+                const postDate = new Date(p.createdAt || p.id);
                 return postDate.toDateString() === todayStr;
             });
 
@@ -3176,13 +3182,18 @@
             if (file.size > 250 * 1024 * 1024) { showToast('Vidéo trop lourde : 250 Mo maximum avant compression.'); event.target.value=''; return; }
             showToast('Optimisation de la vidéo en cours…');
             const optimizedFile = await compressHypieVideo(file, { maxSide: 1280, bitrate: 1400000 });
+            if (optimizedFile.size > 50 * 1024 * 1024) {
+                showToast('Vidéo trop lourde : 50 Mo maximum.');
+                event.target.value = '';
+                return;
+            }
 
             const now = new Date();
             const todayStr = now.toDateString();
 
             const userTodayPosts = posts.filter(p => {
                 if (p.username !== currentUser.username) return false;
-                const postDate = new Date(p.id);
+                const postDate = new Date(p.createdAt || p.id);
                 return postDate.toDateString() === todayStr;
             });
 
@@ -3208,7 +3219,7 @@
                 if (mediaError) throw mediaError;
             } catch (saveError) {
                 console.error('Publication Supabase:', saveError);
-                showToast('Échec de publication : vérifie les règles Storage/RLS puis réessaie.');
+                showToast('Échec de publication : ' + ((saveError && saveError.message) || saveError) + ' (' + ((saveError && (saveError.code || saveError.statusCode)) || '-') + ')');
                 event.target.value = '';
                 return;
             }
@@ -3224,6 +3235,7 @@
 
             const newPost = {
                 id: savedPost.id,
+                createdAt: savedPost.created_at,
                 username: currentUser.username,
                 description: desc,
                 videoUrl: videoUrl,
