@@ -1524,7 +1524,7 @@
     </div>
     <div id="login-form" class="auth-form" style="display: none;">
      <h3 style="text-align: center; margin-bottom: 10px;">Connexion</h3>
-     <input type="text" id="login-username" class="auth-input" placeholder="Nom d'utilisateur"> <input type="password" id="login-password" class="auth-input" placeholder="Mot de passe">
+     <input type="email" id="login-email" class="auth-input" placeholder="Adresse email" autocomplete="email"> <input type="password" id="login-password" class="auth-input" placeholder="Mot de passe">
      <button class="auth-btn" onclick="login()">Se connecter</button>
      <div class="auth-switch" onclick="toggleAuthMode(true)">
       Pas de compte ? <span>Créer un compte</span>
@@ -1893,6 +1893,7 @@
     </button>
    </div>
   </div>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script>
         let usersDB = {};
         let currentUser = null;
@@ -1921,14 +1922,12 @@
         let hypeePurchaseRequests = [];
         let hypeePurchaseRequestSeq = 0;
 
-        // Compte admin direct, code fixe intégré (aucune configuration)
+        // Compte admin : le rôle vient désormais de Supabase (colonne profiles.is_admin), plus de mot de passe dans le code
         const ADMIN_USERNAME = 'admin';
-        const ADMIN_PASSWORD = 'Hypie@2026';
         usersDB[ADMIN_USERNAME] = {
             fullname: 'Administrateur HYPIE',
             username: ADMIN_USERNAME,
             email: 'admin@hypie.app',
-            password: ADMIN_PASSWORD,
             isAdmin: true,
             avatarUrl: null,
             coverUrl: null,
@@ -2060,11 +2059,106 @@
             document.getElementById('login-form').style.display = isRegister ? 'none' : 'flex';
         }
 
-        function register() {
+        // ===== SUPABASE =====
+        const SUPABASE_URL = 'https://foadsocyngwvhwnbuwxv.supabase.co';
+        const SUPABASE_ANON_KEY = 'sb_publishable_c-XuA1Gkq00pSSFKg9A2Gw_JJ1QaInD'; // clé publique publishable
+        const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+        // Persistance HYPIE : Auth, profils, publications et médias.
+        // Les soldes HYPEE restent volontairement hors de cette première étape :
+        // ils devront être modifiés par une fonction serveur avec journal de transactions.
+        async function uploadHypieMedia(bucket, userId, file, prefix) {
+            const ext = (file.type && file.type.includes('webm')) ? 'webm' :
+                        (file.type && file.type.includes('mp4')) ? 'mp4' :
+                        (file.type && file.type.includes('png')) ? 'png' : 'webp';
+            const path = `${userId}/${prefix}-${Date.now()}-${crypto.randomUUID()}.${ext}`;
+            const { data, error } = await sb.storage.from(bucket).upload(path, file, {
+                contentType: file.type || 'application/octet-stream',
+                cacheControl: '3600', upsert: false
+            });
+            if (error) throw error;
+            const { data: publicData } = sb.storage.from(bucket).getPublicUrl(data.path);
+            return publicData.publicUrl;
+        }
+
+        async function loadHypiePosts() {
+            const { data, error } = await sb.from('posts')
+                .select('id, author_id, caption, post_type, status, created_at, post_media(media_url, media_type)')
+                .eq('status', 'published').order('created_at', { ascending: false }).limit(100);
+            if (error) throw error;
+            const rows = data || [];
+            const authorIds = [...new Set(rows.map(p => p.author_id).filter(Boolean))];
+            const profileMap = {};
+            if (authorIds.length) {
+                const { data: profileRows, error: profileError } = await sb.from('profiles')
+                    .select('id, username, full_name, avatar_url').in('id', authorIds);
+                if (profileError) throw profileError;
+                (profileRows || []).forEach(profile => { profileMap[profile.id] = profile; });
+            }
+            const ids = rows.map(p => p.id);
+            let commentsByPost = {};
+            if (ids.length) {
+                const { data: commentRows, error: commentError } = await sb.from('comments')
+                    .select('post_id, content, author_id, created_at')
+                    .in('post_id', ids).order('created_at', { ascending: true });
+                if (commentError) throw commentError;
+                const commentAuthorIds = [...new Set((commentRows || []).map(c => c.author_id).filter(Boolean))];
+                let commentProfiles = {};
+                if (commentAuthorIds.length) {
+                    const { data: cp } = await sb.from('profiles').select('id, username').in('id', commentAuthorIds);
+                    (cp || []).forEach(profile => { commentProfiles[profile.id] = profile.username; });
+                }
+                (commentRows || []).forEach(c => {
+                    (commentsByPost[c.post_id] ||= []).push({ username: commentProfiles[c.author_id] || 'membre', text: c.content });
+                });
+            }
+            posts = rows.map(row => {
+                const media = (row.post_media || [])[0] || {};
+                const profile = profileMap[row.author_id] || {};
+                const username = profile.username || 'membre';
+                if (!usersDB[username]) usersDB[username] = {
+                    username, fullname: profile.full_name || username,
+                    avatarUrl: profile.avatar_url || null, balance: 0,
+                    followers: [], following: [], openChats: [], seenNov: []
+                };
+                return {
+                    id: row.id, createdAt: row.created_at, username, description: row.caption || '',
+                    videoUrl: media.media_url || '', challengeTitle: null,
+                    likes: 0, likedBy: [], comments: commentsByPost[row.id] || []
+                };
+            }).filter(p => p.videoUrl);
+            if (ids.length) {
+                const { data: likeRows } = await sb.from('likes').select('post_id, user_id').in('post_id', ids);
+                const likerIds = [...new Set((likeRows || []).map(l => l.user_id).filter(Boolean))];
+                let likerProfiles = {};
+                if (likerIds.length) {
+                    const { data: lp } = await sb.from('profiles').select('id, username').in('id', likerIds);
+                    (lp || []).forEach(profile => { likerProfiles[profile.id] = profile.username; });
+                }
+                (likeRows || []).forEach(l => {
+                    const post = posts.find(p => String(p.id) === String(l.post_id));
+                    if (post) { post.likes++; if (likerProfiles[l.user_id]) post.likedBy.push(likerProfiles[l.user_id]); }
+                });
+            }
+        }
+
+        function authErrorMsg(error) {
+            const m = (error && error.message) || '';
+            if (m.includes('Database error')) return "Nom d'utilisateur déjà pris !";
+            if (m.includes('Invalid login credentials')) return "Identifiants incorrects !";
+            if (m.includes('Email not confirmed')) return "Confirme d'abord ton email (lien reçu par mail).";
+            if (m.includes('already registered')) return "Cet email est déjà utilisé.";
+            if (m.includes('at least')) return "Mot de passe : 6 caractères minimum.";
+            if (m.includes('rate limit')) return "Trop de tentatives, réessaie dans quelques minutes.";
+            if (m.includes('fetch')) return "Connexion impossible, vérifie ta connexion internet.";
+            return m || "Une erreur est survenue.";
+        }
+
+        async function register() {
             const fullname = document.getElementById('reg-fullname').value.trim();
             let username = document.getElementById('reg-username').value.trim();
             const email = document.getElementById('reg-email').value.trim();
-            const password = document.getElementById('reg-password').value.trim();
+            const password = document.getElementById('reg-password').value;
 
             if (!fullname || !username || !email || !password) {
                 showToast("Veuillez remplir tous les champs !");
@@ -2078,47 +2172,104 @@
                 return;
             }
 
-            if (usersDB[username]) {
-                showToast("Nom d'utilisateur déjà pris !");
+            if (password.length < 6) {
+                showToast("Mot de passe : 6 caractères minimum.");
                 return;
             }
 
-            usersDB[username] = {
-                fullname: fullname,
-                username: username,
-                email: email,
-                password: password,
-                avatarUrl: null,
-                coverUrl: null,
-                balance: 0.000000000,
-                followers: [],
-                following: []
-            };
+            const { data, error } = await sb.auth.signUp({
+                email,
+                password,
+                options: { data: { username, full_name: fullname } }
+            });
 
-            currentUser = usersDB[username];
-            initUserSession();
+            if (error) {
+                showToast(authErrorMsg(error));
+                return;
+            }
+
+            // Confirmation par email activée : pas de session immédiate
+            if (!data.session) {
+                showToast("Compte créé ! Confirme ton email puis connecte-toi.");
+                toggleAuthMode(false);
+                return;
+            }
             showToast("Compte créé avec succès !");
+            // la suite est gérée par onAuthStateChange
         }
 
-        function login() {
-            let username = document.getElementById('login-username').value.trim();
-            const password = document.getElementById('login-password').value.trim();
+        async function login() {
+            const email = document.getElementById('login-email').value.trim();
+            const password = document.getElementById('login-password').value;
 
-            if (username.startsWith('@')) username = username.substring(1);
+            if (!email || !password) {
+                showToast("Saisis ton email et ton mot de passe.");
+                return;
+            }
 
-            if (usersDB[username] && usersDB[username].password === password && usersDB[username].banned) {
+            const { error } = await sb.auth.signInWithPassword({ email, password });
+            if (error) {
+                showToast(authErrorMsg(error));
+                return;
+            }
+            // la suite est gérée par onAuthStateChange
+        }
+
+        async function startSessionFromSupabase(authUser) {
+            if (currentUser && currentUser.authId === authUser.id) return;
+
+            const { data: profil, error } = await sb
+                .from('profiles').select('*').eq('id', authUser.id).single();
+
+            if (error || !profil) {
+                showToast("Profil introuvable.");
+                await sb.auth.signOut();
+                return;
+            }
+
+            if (profil.status === 'banned') {
+                await sb.auth.signOut();
                 showToast("Ce compte a été banni par l'administrateur.");
                 return;
             }
 
-            if (usersDB[username] && usersDB[username].password === password) {
-                currentUser = usersDB[username];
-                initUserSession();
-                showToast("Bienvenue !");
-            } else {
-                showToast("Identifiants incorrects !");
+            const existing = usersDB[profil.username] || {};
+            const u = Object.assign(
+                { balance: 0.000000000, followers: [], following: [], openChats: [], seenNov: [] },
+                existing,
+                {
+                    authId: authUser.id,
+                    fullname: profil.full_name || profil.username,
+                    username: profil.username,
+                    email: authUser.email,
+                    avatarUrl: profil.avatar_url || existing.avatarUrl || null,
+                    coverUrl: existing.coverUrl || null,
+                    isAdmin: profil.is_admin === true
+                }
+            );
+            usersDB[u.username] = u;
+            currentUser = u;
+            try {
+                await loadHypiePosts();
+            } catch (loadError) {
+                console.error('Chargement du fil Supabase:', loadError);
+                showToast('Connecté, mais le fil n’a pas pu être chargé. Vérifie les règles RLS.');
             }
+            initUserSession();
+            showToast("Bienvenue !");
         }
+
+        sb.auth.onAuthStateChange((event, session) => {
+            if (session && session.user) {
+                // setTimeout : évite d'appeler Supabase dans le callback d'auth
+                setTimeout(() => startSessionFromSupabase(session.user), 0);
+            }
+        });
+        // Restaure automatiquement la session après actualisation ou réouverture.
+        sb.auth.getSession().then(({ data, error }) => {
+            if (error) console.error('Restauration session:', error);
+            if (data?.session?.user) startSessionFromSupabase(data.session.user);
+        });
 
         function initUserSession() {
             document.getElementById('auth-screen').style.display = 'none';
@@ -2152,10 +2303,11 @@
             renderPurchaseHistory();
         }
 
-        function logout() {
+        async function logout() {
             if (currentUser) {
                 currentUser.balance = currentHypeeBalance;
             }
+            try { await sb.auth.signOut(); } catch (e) { console.error(e); }
             currentUser = null;
             displayedUser = null;
             pauseAllFeedVideos();
@@ -2355,21 +2507,28 @@
             renderProfileView();
         }
 
-        function deleteVideo(postId, event) {
+        async function deleteVideo(postId, event) {
             event.stopPropagation();
             if (confirm("Voulez-vous vraiment supprimer cette vidéo ?")) {
-                posts = posts.filter(p => p.id !== postId);
+                const post = posts.find(p => String(p.id) === String(postId));
+                if (post && currentUser && post.username === currentUser.username) {
+                    const { error } = await sb.from('posts').update({ status: 'deleted' }).eq('id', postId).eq('author_id', currentUser.authId);
+                    if (error) { console.error(error); showToast('Suppression non enregistrée.'); return; }
+                }
+                posts = posts.filter(p => String(p.id) !== String(postId));
                 renderProfileUserPosts();
                 renderFeed(posts);
                 showToast("Vidéo supprimée");
             }
         }
 
-        function editProfileInfo() {
+        async function editProfileInfo() {
             if (!currentUser) return;
             
             const newName = prompt("Nouveau nom complet :", currentUser.fullname);
             if (newName !== null && newName.trim() !== '') {
+                const { error } = await sb.from('profiles').update({ full_name: newName.trim() }).eq('id', currentUser.authId);
+                if (error) { console.error(error); showToast('Modification non enregistrée.'); return; }
                 currentUser.fullname = newName.trim();
                 displayedUser.fullname = currentUser.fullname;
                 document.getElementById('profile-name').innerText = currentUser.fullname;
@@ -2380,21 +2539,115 @@
             }
         }
 
+        // HYPIE MEDIA OPTIMIZER : images WebP + videos 720p when supported.
+        async function compressHypieImage(file, options = {}) {
+            if (!file || !file.type.startsWith('image/')) return file;
+            const maxSide = options.maxSide || 1200;
+            const quality = options.quality || 0.80;
+            const bitmap = await createImageBitmap(file);
+            const ratio = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(bitmap.width * ratio));
+            canvas.height = Math.max(1, Math.round(bitmap.height * ratio));
+            const ctx = canvas.getContext('2d', { alpha: false });
+            ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+            bitmap.close && bitmap.close();
+            const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', quality));
+            if (!blob) return file;
+            return new File([blob], (file.name || 'hypie-image').replace(/\.[^.]+$/, '') + '.webp', { type: 'image/webp', lastModified: Date.now() });
+        }
+
+        async function compressHypieVideo(file, options = {}) {
+            if (!file || !file.type.startsWith('video/')) return file;
+            // Au-delà de 25 Mo, on n'essaie pas de recompresser (risque de crash mémoire sur mobile)
+            if (file.size > 25 * 1024 * 1024) return file;
+            // La conversion dépend du support MediaRecorder du navigateur. En cas d'échec,
+            // le fichier original est conservé pour éviter de bloquer la publication.
+            if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) return file;
+            const video = document.createElement('video');
+            video.muted = true; video.playsInline = true; video.preload = 'auto';
+            const sourceUrl = URL.createObjectURL(file);
+            video.src = sourceUrl;
+            try {
+                await new Promise((resolve, reject) => {
+                    video.onloadedmetadata = resolve;
+                    video.onerror = () => reject(new Error('Lecture vidéo impossible'));
+                    video.load();
+                });
+                const maxSide = options.maxSide || 1280;
+                const ratio = Math.min(1, maxSide / Math.max(video.videoWidth, video.videoHeight));
+                const canvas = document.createElement('canvas');
+                canvas.width = Math.max(2, Math.round(video.videoWidth * ratio / 2) * 2);
+                canvas.height = Math.max(2, Math.round(video.videoHeight * ratio / 2) * 2);
+                const ctx = canvas.getContext('2d');
+                const videoStream = canvas.captureStream(25);
+                // Conserver le son quand le navigateur permet de récupérer la piste audio.
+                let sourceStream;
+                try {
+                    sourceStream = video.captureStream ? video.captureStream() : (video.mozCaptureStream ? video.mozCaptureStream() : null);
+                    if (sourceStream) sourceStream.getAudioTracks().forEach(track => videoStream.addTrack(track));
+                } catch (_) {}
+                const mime = ['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'].find(t => MediaRecorder.isTypeSupported(t));
+                if (!mime) { videoStream.getTracks().forEach(t=>t.stop()); return file; }
+                const recorder = new MediaRecorder(videoStream, { mimeType: mime, videoBitsPerSecond: options.bitrate || 1400000 });
+                const chunks = [];
+                recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+                const finished = new Promise((resolve, reject) => {
+                    recorder.onstop = () => resolve(new Blob(chunks, { type: mime }));
+                    recorder.onerror = () => reject(new Error('Compression vidéo impossible'));
+                });
+                let raf;
+                const draw = () => {
+                    if (video.ended || video.paused) return;
+                    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                    raf = requestAnimationFrame(draw);
+                };
+                recorder.start(250);
+                await video.play();
+                draw();
+                const maxWaitMs = ((isFinite(video.duration) ? video.duration : 60) + 5) * 1000;
+                await Promise.race([
+                    new Promise(resolve => { video.onended = resolve; }),
+                    new Promise(resolve => setTimeout(resolve, maxWaitMs))
+                ]);
+                if (raf) cancelAnimationFrame(raf);
+                recorder.stop();
+                const blob = await finished;
+                videoStream.getTracks().forEach(t => t.stop());
+                if (!blob || !blob.size || blob.size >= file.size) return file;
+                return new File([blob], (file.name || 'hypie-video').replace(/\.[^.]+$/, '') + '.webm', { type: mime, lastModified: Date.now() });
+            } catch (err) {
+                console.warn('HYPIE video compression fallback:', err);
+                return file;
+            } finally {
+                video.pause(); video.src = ''; URL.revokeObjectURL(sourceUrl);
+            }
+        }
+
+        function formatMediaSize(bytes) {
+            return bytes < 1024*1024 ? (bytes/1024).toFixed(0)+' Ko' : (bytes/1024/1024).toFixed(2)+' Mo';
+        }
+
         function triggerAvatarUpload() {
             if (currentUser && displayedUser && currentUser.username === displayedUser.username) {
                 document.getElementById('avatar-file-input').click();
             }
         }
 
-        function processAvatarUpload(event) {
+        async function processAvatarUpload(event) {
             const file = event.target.files[0];
             if (!file) return;
-
-            const imageUrl = URL.createObjectURL(file);
-            currentUser.avatarUrl = imageUrl;
-            
-            updateAvatarDisplay();
-            showToast("Photo de profil mise à jour !");
+            try {
+                const optimized = await compressHypieImage(file, { maxSide: 600, quality: 0.82 });
+                const imageUrl = await uploadHypieMedia('avatars', currentUser.authId, optimized, 'avatar');
+                const { error } = await sb.from('profiles').update({ avatar_url: imageUrl }).eq('id', currentUser.authId);
+                if (error) throw error;
+                currentUser.avatarUrl = imageUrl;
+                updateAvatarDisplay();
+                showToast(`Photo enregistrée : ${formatMediaSize(file.size)} → ${formatMediaSize(optimized.size)}`);
+            } catch (err) { showToast("Impossible d'optimiser cette image."); }
+            event.target.value = '';
         }
 
         function updateAvatarDisplay() {
@@ -2415,15 +2668,16 @@
             }
         }
 
-        function processCoverUpload(event) {
+        async function processCoverUpload(event) {
             const file = event.target.files[0];
             if (!file) return;
-
-            const imageUrl = URL.createObjectURL(file);
-            currentUser.coverUrl = imageUrl;
-
-            updateCoverDisplay();
-            showToast("Photo de couverture mise à jour !");
+            try {
+                const optimized = await compressHypieImage(file, { maxSide: 1600, quality: 0.80 });
+                currentUser.coverUrl = URL.createObjectURL(optimized);
+                updateCoverDisplay();
+                showToast(`Couverture optimisée : ${formatMediaSize(file.size)} → ${formatMediaSize(optimized.size)}`);
+            } catch (err) { showToast("Impossible d'optimiser cette image."); }
+            event.target.value = '';
         }
 
         function updateCoverDisplay() {
@@ -2436,12 +2690,8 @@
             }
         }
 
-        setInterval(() => {
-            if (currentUser) {
-                currentHypeeBalance += hypeePerSecond;
-                updateBalanceUI();
-            }
-        }, 1000);
+        // Pas de création automatique de HYPEE côté navigateur : un solde doit
+        // provenir d'opérations serveur vérifiables, jamais d'un simple timer client.
 
         function updateBalanceUI() {
             const formatted = currentHypeeBalance.toFixed(9) + " HYPEE";
@@ -2618,11 +2868,16 @@
             document.getElementById('new-product-img-file').click();
         }
 
-        function previewProductImage(event) {
+        async function previewProductImage(event) {
             const file = event.target.files[0];
             if (file) {
-                newProductImgUrl = URL.createObjectURL(file);
-                document.getElementById('product-img-preview').style.display = 'block';
+                try {
+                    const optimized = await compressHypieImage(file, { maxSide: 1000, quality: 0.80 });
+                    newProductImgUrl = URL.createObjectURL(optimized);
+                    const preview = document.getElementById('product-img-preview');
+                    preview.textContent = `Image optimisée ✓ (${formatMediaSize(file.size)} → ${formatMediaSize(optimized.size)})`;
+                    preview.style.display = 'block';
+                } catch (err) { showToast("Impossible d'optimiser cette image."); }
             }
         }
 
@@ -2909,7 +3164,7 @@
 
             const userTodayPosts = posts.filter(p => {
                 if (p.username !== currentUser.username) return false;
-                const postDate = new Date(p.id);
+                const postDate = new Date(p.createdAt || p.id);
                 return postDate.toDateString() === todayStr;
             });
 
@@ -2921,16 +3176,24 @@
             document.getElementById('video-file-input').click();
         }
 
-        function processVideoUpload(event) {
+        async function processVideoUpload(event) {
             const file = event.target.files[0];
             if (!file) return;
+            if (file.size > 250 * 1024 * 1024) { showToast('Vidéo trop lourde : 250 Mo maximum avant compression.'); event.target.value=''; return; }
+            showToast('Optimisation de la vidéo en cours…');
+            const optimizedFile = await compressHypieVideo(file, { maxSide: 1280, bitrate: 1400000 });
+            if (optimizedFile.size > 50 * 1024 * 1024) {
+                showToast('Vidéo trop lourde : 50 Mo maximum.');
+                event.target.value = '';
+                return;
+            }
 
             const now = new Date();
             const todayStr = now.toDateString();
 
             const userTodayPosts = posts.filter(p => {
                 if (p.username !== currentUser.username) return false;
-                const postDate = new Date(p.id);
+                const postDate = new Date(p.createdAt || p.id);
                 return postDate.toDateString() === todayStr;
             });
 
@@ -2940,8 +3203,26 @@
                 return;
             }
 
-            const videoUrl = URL.createObjectURL(file);
             const desc = document.getElementById('video-desc').value.trim() || "Nouvelle vidéo Hypie 🚀";
+            let videoUrl;
+            let savedPost;
+            try {
+                videoUrl = await uploadHypieMedia('posts', currentUser.authId, optimizedFile, 'video');
+                const { data: postRow, error: postError } = await sb.from('posts').insert({
+                    author_id: currentUser.authId, caption: desc, post_type: 'video', status: 'published'
+                }).select('id, created_at').single();
+                if (postError) throw postError;
+                savedPost = postRow;
+                const { error: mediaError } = await sb.from('post_media').insert({
+                    post_id: postRow.id, media_url: videoUrl, media_type: 'video', file_size: optimizedFile.size
+                });
+                if (mediaError) throw mediaError;
+            } catch (saveError) {
+                console.error('Publication Supabase:', saveError);
+                showToast('Échec de publication : ' + ((saveError && saveError.message) || saveError) + ' (' + ((saveError && (saveError.code || saveError.statusCode)) || '-') + ')');
+                event.target.value = '';
+                return;
+            }
 
             let challengeTitle = null;
 
@@ -2953,7 +3234,8 @@
             }
 
             const newPost = {
-                id: Date.now(),
+                id: savedPost.id,
+                createdAt: savedPost.created_at,
                 username: currentUser.username,
                 description: desc,
                 videoUrl: videoUrl,
@@ -2964,9 +3246,9 @@
             };
 
             posts.unshift(newPost);
-            currentHypeeBalance += 1.0;
-            updateBalanceUI();
-
+            showToast(`Vidéo prête : ${formatMediaSize(file.size)} → ${formatMediaSize(optimizedFile.size)}`);
+            // Aucun HYPEE n'est créé côté navigateur : la récompense sera branchée
+            // à un traitement serveur sécurisé dans une phase dédiée.
             renderFeed(posts);
             renderProfileUserPosts();
 
@@ -3252,37 +3534,24 @@
             updateSoundHint();
         }
 
-        function toggleLikeById(postId, btn) {
+        async function toggleLikeById(postId, btn) {
             const post = posts.find(item => String(item.id) === String(postId));
             if (!post || !currentUser) { showToast("Connecte-toi pour envoyer un J'aime."); return; }
             if (!Array.isArray(post.likedBy)) post.likedBy = [];
-            if (post.likedBy.includes(currentUser.username)) {
-                showToast("Ton J'aime a déjà été envoyé : le transfert HYPEE n'est pas annulable.");
+            if (post.likedBy.includes(currentUser.username)) { showToast("Tu as déjà aimé cette vidéo."); return; }
+            const { error } = await sb.from('likes').insert({ post_id: post.id, user_id: currentUser.authId });
+            if (error) {
+                console.error('Like Supabase:', error);
+                showToast(error.code === '23505' ? "Tu as déjà aimé cette vidéo." : "J'aime non enregistré.");
                 return;
             }
-            if (post.username === currentUser.username) {
-                showToast("Tu ne peux pas envoyer un J'aime rémunéré à ta propre vidéo.");
-                return;
-            }
-            if (currentHypeeBalance + 1e-12 < HYPEE_LIKE_COST) {
-                showToast("Solde insuffisant : un J'aime coûte 0.0001 HYPEE.");
-                return;
-            }
-            const creator = usersDB[post.username];
-            if (!creator) { showToast("Le compte du créateur est introuvable : transfert annulé."); return; }
-
-            // Transfert direct : le fan paie 0.0001 HYPEE, le créateur reçoit exactement 0.0001 HYPEE.
-            currentHypeeBalance = Math.max(0, currentHypeeBalance - HYPEE_LIKE_COST);
-            currentUser.balance = currentHypeeBalance;
-            creator.balance = (Number(creator.balance) || 0) + HYPEE_LIKE_COST;
             post.likedBy.push(currentUser.username);
-            post.isLiked = true;
             post.likes = (Number(post.likes) || 0) + 1;
             btn.classList.add('liked');
             const count = btn.querySelector('.like-count');
             if (count) count.textContent = post.likes;
-            updateBalanceUI();
-            showToast("J'aime envoyé : -0.0001 HYPEE / +0.0001 HYPEE au créateur.");
+            // Le transfert de 0.0001 HYPEE sera activé avec le portefeuille serveur sécurisé.
+            showToast("J'aime enregistré !");
         }
 
         // Compatibilité si un ancien bouton appelle encore toggleLike(index, bouton).
@@ -3324,11 +3593,11 @@
         function addComment() {
             const input = document.getElementById('comment-input');
             const val = input.value.trim();
-            if (val !== '' && activeVideoIndex !== null) {
-                posts[activeVideoIndex].comments.push({
-                    username: currentUser.username,
-                    text: val
-                });
+            if (val !== '' && activeVideoIndex !== null && currentUser) {
+                const targetPost = posts[activeVideoIndex];
+                sb.from('comments').insert({ post_id: targetPost.id, author_id: currentUser.authId, content: val })
+                    .then(({ error }) => { if (error) { console.error(error); showToast('Commentaire non enregistré.'); } });
+                targetPost.comments.push({ username: currentUser.username, text: val });
                 renderComments();
                 const post = posts[activeVideoIndex];
                 document.querySelectorAll('.video-card[data-post-id="' + post.id + '"] .comment-count')
@@ -3934,10 +4203,13 @@
                 showToast('Ton édit a été transmis à l’administration.');
             };
             if (file) {
-                const reader = new FileReader();
-                reader.onload = () => save(reader.result);
-                reader.onerror = () => showToast('Impossible de lire cette vidéo. Réessaie.');
-                reader.readAsDataURL(file);
+                showToast('Optimisation de la vidéo en cours…');
+                compressHypieVideo(file, { maxSide: 1280, bitrate: 1200000 }).then(optimized => {
+                    const reader = new FileReader();
+                    reader.onload = () => save(reader.result);
+                    reader.onerror = () => showToast('Impossible de lire cette vidéo. Réessaie.');
+                    reader.readAsDataURL(optimized);
+                }).catch(() => showToast('Impossible de traiter cette vidéo.'));
             } else save(null);
         }
         function publishGamificationPost() {
