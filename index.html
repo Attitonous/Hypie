@@ -2558,6 +2558,36 @@
             return new File([blob], (file.name || 'hypie-image').replace(/\.[^.]+$/, '') + '.webp', { type: 'image/webp', lastModified: Date.now() });
         }
 
+        // Barre de progression publication HYPIE (compression réelle + envoi en cours).
+        function hypieProgressStart() {
+            let box = document.getElementById('hypie-upload-progress');
+            if (!box) {
+                box = document.createElement('div');
+                box.id = 'hypie-upload-progress';
+                box.innerHTML = `
+                    <div class="hypie-progress-head"><strong id="hypie-progress-title">Préparation de la vidéo</strong><span id="hypie-progress-value">0%</span></div>
+                    <div class="hypie-progress-track"><div id="hypie-progress-fill"></div></div>
+                    <div id="hypie-progress-detail">Garde HYPIE ouvert pendant le traitement.</div>`;
+                document.body.appendChild(box);
+            }
+            box.style.display = 'block';
+            hypieProgressUpdate(0, 'Préparation de la vidéo', 'Analyse du fichier…', false);
+        }
+        function hypieProgressUpdate(percent, title, detail, indeterminate = false) {
+            const box = document.getElementById('hypie-upload-progress');
+            if (!box) return;
+            const fill = document.getElementById('hypie-progress-fill');
+            document.getElementById('hypie-progress-title').textContent = title || 'Publication en cours';
+            document.getElementById('hypie-progress-value').textContent = indeterminate ? '…' : Math.round(Math.max(0, Math.min(100, percent))) + '%';
+            document.getElementById('hypie-progress-detail').textContent = detail || '';
+            fill.classList.toggle('indeterminate', !!indeterminate);
+            if (!indeterminate) fill.style.width = Math.max(0, Math.min(100, percent)) + '%';
+        }
+        function hypieProgressHide() {
+            const box = document.getElementById('hypie-upload-progress');
+            if (box) box.style.display = 'none';
+        }
+
         async function compressHypieVideo(file, options = {}) {
             if (!file || !file.type || !file.type.startsWith('video/')) return file;
 
@@ -2644,6 +2674,9 @@
                 const drawFrame = () => {
                     if (video.readyState >= 2 && !video.ended) {
                         try { ctx.drawImage(video, 0, 0, canvas.width, canvas.height); } catch (_) {}
+                        if (typeof options.onProgress === 'function' && video.duration > 0) {
+                            options.onProgress(Math.min(99, (video.currentTime / video.duration) * 100));
+                        }
                     }
                     if (!video.ended && !video.paused) rafId = requestAnimationFrame(drawFrame);
                 };
@@ -3252,12 +3285,15 @@
         async function processVideoUpload(event) {
             const file = event.target.files && event.target.files[0];
             if (!file) return;
+            hypieProgressStart();
             if (!currentUser || !currentUser.authId) {
+                hypieProgressHide();
                 showToast('Connecte-toi avant de publier une vidéo.');
                 event.target.value = '';
                 return;
             }
             if (file.size > 250 * 1024 * 1024) {
+                hypieProgressHide();
                 showToast('Vidéo trop lourde : 250 Mo maximum avant optimisation.');
                 event.target.value = '';
                 return;
@@ -3265,19 +3301,23 @@
 
             let optimizedFile = file;
             try {
-                showToast('Optimisation de la vidéo en cours… garde HYPIE ouvert.');
+                hypieProgressUpdate(0, 'Optimisation de la vidéo', 'Compression en cours… garde HYPIE ouvert.', false);
                 optimizedFile = await compressHypieVideo(file, {
                     maxSide: 1280,
                     bitrate: 1000000,
-                    minSizeToCompress: 8 * 1024 * 1024
+                    minSizeToCompress: 8 * 1024 * 1024,
+                    onProgress: percent => hypieProgressUpdate(percent, 'Optimisation de la vidéo', 'Compression de la vidéo…', false)
                 });
+                hypieProgressUpdate(100, 'Optimisation terminée', `Fichier prêt : ${formatMediaSize(optimizedFile.size)}`, false);
             } catch (compressionError) {
                 console.warn('HYPIE optimisation :', compressionError);
                 optimizedFile = file;
+                hypieProgressUpdate(100, 'Optimisation ignorée', 'Le fichier original sera utilisé.', false);
             }
 
             const MAX_UPLOAD_SIZE = 50 * 1024 * 1024;
             if (optimizedFile.size > MAX_UPLOAD_SIZE) {
+                hypieProgressHide();
                 showToast(`Vidéo encore trop lourde après optimisation (${formatMediaSize(optimizedFile.size)}). Maximum : 50 Mo. Essaie une vidéo plus courte.`);
                 event.target.value = '';
                 return;
@@ -3291,6 +3331,7 @@
             });
 
             if (userTodayPosts.length >= 3) {
+                hypieProgressHide();
                 showToast('Limite atteinte : 3 vidéos max par jour !');
                 event.target.value = '';
                 return;
@@ -3300,6 +3341,7 @@
             let videoUrl;
             let savedPost;
             try {
+                hypieProgressUpdate(0, 'Envoi de la vidéo', `Transfert de ${formatMediaSize(optimizedFile.size)} vers HYPIE…`, true);
                 showToast(`Envoi de la vidéo (${formatMediaSize(optimizedFile.size)})…`);
                 videoUrl = await uploadHypieMedia('posts', currentUser.authId, optimizedFile, 'video');
                 const { data: postRow, error: postError } = await sb.from('posts').insert({
@@ -3320,11 +3362,14 @@
                 if (mediaError) throw mediaError;
             } catch (saveError) {
                 console.error('Publication Supabase:', saveError);
+                hypieProgressHide();
                 showToast('Échec de publication : ' + ((saveError && saveError.message) || saveError) + ' (' + ((saveError && (saveError.code || saveError.statusCode)) || '-') + ')');
                 event.target.value = '';
                 return;
             }
 
+            hypieProgressUpdate(100, 'Publication terminée', 'Ta vidéo est publiée sur HYPIE.', false);
+            setTimeout(hypieProgressHide, 1800);
             let challengeTitle = null;
 
             if (selectedChallengeForUpload) {
@@ -4739,5 +4784,17 @@
             setTimeout(() => { toast.style.display = 'none'; }, 3000);
         }
     </script>
- </body>
+ <style>
+#hypie-upload-progress{display:none;position:fixed;z-index:99999;left:16px;right:16px;bottom:18px;max-width:520px;margin:auto;padding:14px 16px;background:#171717;color:#fff;border:1px solid rgba(255,255,255,.16);border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.28);font:14px system-ui,sans-serif}
+#hypie-upload-progress .hypie-progress-head{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:10px}
+#hypie-progress-title{font-size:14px}#hypie-progress-value{font-weight:700;white-space:nowrap}
+#hypie-upload-progress .hypie-progress-track{height:8px;overflow:hidden;background:rgba(255,255,255,.2);border-radius:20px}
+#hypie-progress-fill{height:100%;width:0;background:#27c77a;border-radius:20px;transition:width .2s ease}
+#hypie-progress-fill.indeterminate{width:38%;animation:hypieProgressMove 1.15s ease-in-out infinite alternate}
+#hypie-progress-detail{margin-top:8px;font-size:12px;color:rgba(255,255,255,.78)}
+@keyframes hypieProgressMove{from{transform:translateX(0)}to{transform:translateX(165%)}}
+@media(prefers-reduced-motion:reduce){#hypie-progress-fill{transition:none}#hypie-progress-fill.indeterminate{animation:none;width:65%}}
+</style>
+
+</body>
 </html>
