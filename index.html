@@ -2571,7 +2571,10 @@
                 document.body.appendChild(box);
             }
             box.style.display = 'block';
-            hypieProgressUpdate(0, 'Préparation de la vidéo', 'Analyse du fichier…', false);
+            box.style.visibility = 'visible';
+            box.setAttribute('role', 'status');
+            box.setAttribute('aria-live', 'polite');
+            hypieProgressUpdate(0, 'Préparation de la vidéo', 'Analyse du fichier…', true);
         }
         function hypieProgressUpdate(percent, title, detail, indeterminate = false) {
             const box = document.getElementById('hypie-upload-progress');
@@ -2686,6 +2689,7 @@
                     else video.addEventListener('ended', resolve, { once: true });
                 });
                 recorder.start(1000);
+                if (typeof options.onProgress === 'function') options.onProgress(0);
                 await video.play();
                 drawFrame();
 
@@ -2717,6 +2721,7 @@
                 return optimized;
             } catch (err) {
                 console.warn('HYPIE compression : fichier original conservé.', err);
+                if (typeof options.onError === 'function') options.onError(err);
                 return file;
             } finally {
                 if (rafId) cancelAnimationFrame(rafId);
@@ -3306,7 +3311,8 @@
                     maxSide: 1280,
                     bitrate: 1000000,
                     minSizeToCompress: 8 * 1024 * 1024,
-                    onProgress: percent => hypieProgressUpdate(percent, 'Optimisation de la vidéo', 'Compression de la vidéo…', false)
+                    onProgress: percent => hypieProgressUpdate(percent, 'Optimisation de la vidéo', 'Compression de la vidéo… garde HYPIE ouvert.', false),
+                    onError: err => hypieProgressUpdate(0, 'Optimisation impossible', (err && err.message ? err.message : 'Le navigateur ne peut pas compresser cette vidéo.') + ' — fichier original conservé.', true)
                 });
                 hypieProgressUpdate(100, 'Optimisation terminée', `Fichier prêt : ${formatMediaSize(optimizedFile.size)}`, false);
             } catch (compressionError) {
@@ -3341,7 +3347,7 @@
             let videoUrl;
             let savedPost;
             try {
-                hypieProgressUpdate(0, 'Envoi de la vidéo', `Transfert de ${formatMediaSize(optimizedFile.size)} vers HYPIE…`, true);
+                hypieProgressUpdate(0, 'Envoi de la vidéo', `Transfert de ${formatMediaSize(optimizedFile.size)} vers HYPIE… la barre reste animée pendant le transfert.`, true);
                 showToast(`Envoi de la vidéo (${formatMediaSize(optimizedFile.size)})…`);
                 videoUrl = await uploadHypieMedia('posts', currentUser.authId, optimizedFile, 'video');
                 const { data: postRow, error: postError } = await sb.from('posts').insert({
@@ -4785,7 +4791,7 @@
         }
     </script>
  <style>
-#hypie-upload-progress{display:none;position:fixed;z-index:99999;left:16px;right:16px;bottom:18px;max-width:520px;margin:auto;padding:14px 16px;background:#171717;color:#fff;border:1px solid rgba(255,255,255,.16);border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.28);font:14px system-ui,sans-serif}
+#hypie-upload-progress{display:none;position:fixed;z-index:2147483000;left:12px;right:12px;bottom:88px;max-width:520px;margin:auto;padding:14px 16px;background:#171717;color:#fff;border:1px solid rgba(255,255,255,.16);border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.28);font:14px system-ui,sans-serif}
 #hypie-upload-progress .hypie-progress-head{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:10px}
 #hypie-progress-title{font-size:14px}#hypie-progress-value{font-weight:700;white-space:nowrap}
 #hypie-upload-progress .hypie-progress-track{height:8px;overflow:hidden;background:rgba(255,255,255,.2);border-radius:20px}
@@ -4793,6 +4799,7 @@
 #hypie-progress-fill.indeterminate{width:38%;animation:hypieProgressMove 1.15s ease-in-out infinite alternate}
 #hypie-progress-detail{margin-top:8px;font-size:12px;color:rgba(255,255,255,.78)}
 @keyframes hypieProgressMove{from{transform:translateX(0)}to{transform:translateX(165%)}}
+@media(max-width:700px){#hypie-upload-progress{bottom:82px;left:10px;right:10px;padding:13px 14px}}
 @media(prefers-reduced-motion:reduce){#hypie-progress-fill{transition:none}#hypie-progress-fill.indeterminate{animation:none;width:65%}}
 </style>
 
