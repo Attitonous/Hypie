@@ -2558,181 +2558,70 @@
             return new File([blob], (file.name || 'hypie-image').replace(/\.[^.]+$/, '') + '.webp', { type: 'image/webp', lastModified: Date.now() });
         }
 
-        // Barre de progression publication HYPIE (compression réelle + envoi en cours).
-        function hypieProgressStart() {
-            let box = document.getElementById('hypie-upload-progress');
-            if (!box) {
-                box = document.createElement('div');
-                box.id = 'hypie-upload-progress';
-                box.innerHTML = `
-                    <div class="hypie-progress-head"><strong id="hypie-progress-title">Préparation de la vidéo</strong><span id="hypie-progress-value">0%</span></div>
-                    <div class="hypie-progress-track"><div id="hypie-progress-fill"></div></div>
-                    <div id="hypie-progress-detail">Garde HYPIE ouvert pendant le traitement.</div>`;
-                document.body.appendChild(box);
-            }
-            box.style.display = 'block';
-            box.style.visibility = 'visible';
-            box.setAttribute('role', 'status');
-            box.setAttribute('aria-live', 'polite');
-            hypieProgressUpdate(0, 'Préparation de la vidéo', 'Analyse du fichier…', true);
-        }
-        function hypieProgressUpdate(percent, title, detail, indeterminate = false) {
-            const box = document.getElementById('hypie-upload-progress');
-            if (!box) return;
-            const fill = document.getElementById('hypie-progress-fill');
-            document.getElementById('hypie-progress-title').textContent = title || 'Publication en cours';
-            document.getElementById('hypie-progress-value').textContent = indeterminate ? '…' : Math.round(Math.max(0, Math.min(100, percent))) + '%';
-            document.getElementById('hypie-progress-detail').textContent = detail || '';
-            fill.classList.toggle('indeterminate', !!indeterminate);
-            if (!indeterminate) fill.style.width = Math.max(0, Math.min(100, percent)) + '%';
-        }
-        function hypieProgressHide() {
-            const box = document.getElementById('hypie-upload-progress');
-            if (box) box.style.display = 'none';
-        }
-
         async function compressHypieVideo(file, options = {}) {
-            if (!file || !file.type || !file.type.startsWith('video/')) return file;
-
-            // Les très petites vidéos ne nécessitent pas de recompression.
-            // Contrairement à l'ancienne version, les vidéos de plus de 25 Mo
-            // sont aussi traitées : elles doivent être réduites sous la limite Supabase.
-            const minSizeToCompress = options.minSizeToCompress || 8 * 1024 * 1024;
-            if (file.size < minSizeToCompress) return file;
-
-            if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) {
-                console.warn('HYPIE : compression navigateur indisponible, fichier original conservé.');
-                return file;
-            }
-
+            if (!file || !file.type.startsWith('video/')) return file;
+            // Au-delà de 25 Mo, on n'essaie pas de recompresser (risque de crash mémoire sur mobile)
+            if (file.size > 25 * 1024 * 1024) return file;
+            // La conversion dépend du support MediaRecorder du navigateur. En cas d'échec,
+            // le fichier original est conservé pour éviter de bloquer la publication.
+            if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) return file;
             const video = document.createElement('video');
-            video.muted = true;
-            video.playsInline = true;
-            video.preload = 'auto';
-            video.setAttribute('playsinline', '');
+            video.muted = true; video.playsInline = true; video.preload = 'auto';
             const sourceUrl = URL.createObjectURL(file);
-            let stream = null;
-            let sourceStream = null;
-            let recorder = null;
-            let rafId = null;
-            let timeoutId = null;
-
+            video.src = sourceUrl;
             try {
-                video.src = sourceUrl;
                 await new Promise((resolve, reject) => {
-                    const onReady = () => { cleanup(); resolve(); };
-                    const onError = () => { cleanup(); reject(new Error('Lecture vidéo impossible sur cet appareil.')); };
-                    const cleanup = () => {
-                        video.removeEventListener('loadedmetadata', onReady);
-                        video.removeEventListener('error', onError);
-                    };
-                    video.addEventListener('loadedmetadata', onReady, { once: true });
-                    video.addEventListener('error', onError, { once: true });
+                    video.onloadedmetadata = resolve;
+                    video.onerror = () => reject(new Error('Lecture vidéo impossible'));
                     video.load();
                 });
-
-                if (!video.videoWidth || !video.videoHeight || !isFinite(video.duration) || video.duration <= 0) {
-                    throw new Error('Dimensions ou durée vidéo invalides.');
-                }
-
                 const maxSide = options.maxSide || 1280;
                 const ratio = Math.min(1, maxSide / Math.max(video.videoWidth, video.videoHeight));
                 const canvas = document.createElement('canvas');
                 canvas.width = Math.max(2, Math.round(video.videoWidth * ratio / 2) * 2);
                 canvas.height = Math.max(2, Math.round(video.videoHeight * ratio / 2) * 2);
-                const ctx = canvas.getContext('2d', { alpha: false });
-                if (!ctx) throw new Error('Canvas indisponible.');
-
-                stream = canvas.captureStream(25);
-                // Le son est ajouté lorsqu'il est capturable par le navigateur.
+                const ctx = canvas.getContext('2d');
+                const videoStream = canvas.captureStream(25);
+                // Conserver le son quand le navigateur permet de récupérer la piste audio.
+                let sourceStream;
                 try {
-                    const capture = video.captureStream || video.mozCaptureStream;
-                    if (capture) {
-                        sourceStream = capture.call(video);
-                        sourceStream.getAudioTracks().forEach(track => stream.addTrack(track));
-                    }
-                } catch (audioError) {
-                    console.warn('HYPIE : piste audio non récupérable, export vidéo sans son possible.', audioError);
-                }
-
-                const supportedTypes = [
-                    'video/webm;codecs=vp9,opus',
-                    'video/webm;codecs=vp8,opus',
-                    'video/webm'
-                ];
-                const mime = supportedTypes.find(type => MediaRecorder.isTypeSupported(type));
-                if (!mime) throw new Error('Aucun format de compression compatible.');
-
-                const bitrate = options.bitrate || (video.videoWidth >= 1920 ? 1100000 : 900000);
-                recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: bitrate });
+                    sourceStream = video.captureStream ? video.captureStream() : (video.mozCaptureStream ? video.mozCaptureStream() : null);
+                    if (sourceStream) sourceStream.getAudioTracks().forEach(track => videoStream.addTrack(track));
+                } catch (_) {}
+                const mime = ['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'].find(t => MediaRecorder.isTypeSupported(t));
+                if (!mime) { videoStream.getTracks().forEach(t=>t.stop()); return file; }
+                const recorder = new MediaRecorder(videoStream, { mimeType: mime, videoBitsPerSecond: options.bitrate || 1400000 });
                 const chunks = [];
+                recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
                 const finished = new Promise((resolve, reject) => {
-                    recorder.addEventListener('dataavailable', event => {
-                        if (event.data && event.data.size) chunks.push(event.data);
-                    });
-                    recorder.addEventListener('stop', () => resolve(new Blob(chunks, { type: mime })), { once: true });
-                    recorder.addEventListener('error', () => reject(new Error('Erreur pendant l’encodage vidéo.')), { once: true });
+                    recorder.onstop = () => resolve(new Blob(chunks, { type: mime }));
+                    recorder.onerror = () => reject(new Error('Compression vidéo impossible'));
                 });
-
-                const drawFrame = () => {
-                    if (video.readyState >= 2 && !video.ended) {
-                        try { ctx.drawImage(video, 0, 0, canvas.width, canvas.height); } catch (_) {}
-                        if (typeof options.onProgress === 'function' && video.duration > 0) {
-                            options.onProgress(Math.min(99, (video.currentTime / video.duration) * 100));
-                        }
-                    }
-                    if (!video.ended && !video.paused) rafId = requestAnimationFrame(drawFrame);
+                let raf;
+                const draw = () => {
+                    if (video.ended || video.paused) return;
+                    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                    raf = requestAnimationFrame(draw);
                 };
-
-                const videoEnded = new Promise(resolve => {
-                    if (video.ended) resolve();
-                    else video.addEventListener('ended', resolve, { once: true });
-                });
-                recorder.start(1000);
-                if (typeof options.onProgress === 'function') options.onProgress(0);
+                recorder.start(250);
                 await video.play();
-                drawFrame();
-
-                const maxWaitMs = Math.min(Math.max(video.duration * 1500 + 15000, 30000), 15 * 60 * 1000);
+                draw();
+                const maxWaitMs = ((isFinite(video.duration) ? video.duration : 60) + 5) * 1000;
                 await Promise.race([
-                    videoEnded,
-                    new Promise((_, reject) => {
-                        timeoutId = setTimeout(() => reject(new Error('Délai de compression dépassé.')), maxWaitMs);
-                    })
+                    new Promise(resolve => { video.onended = resolve; }),
+                    new Promise(resolve => setTimeout(resolve, maxWaitMs))
                 ]);
-
-                if (rafId) cancelAnimationFrame(rafId);
-                if (timeoutId) clearTimeout(timeoutId);
-                if (recorder.state !== 'inactive') recorder.stop();
+                if (raf) cancelAnimationFrame(raf);
+                recorder.stop();
                 const blob = await finished;
-
-                if (!blob || !blob.size) throw new Error('Le fichier compressé est vide.');
-                if (blob.size >= file.size) {
-                    console.info('HYPIE : compression sans gain, fichier original conservé.');
-                    return file;
-                }
-
-                const outputName = (file.name || 'hypie-video').replace(/\.[^.]+$/, '') + '.webm';
-                const optimized = new File([blob], outputName, {
-                    type: mime,
-                    lastModified: Date.now()
-                });
-                console.info('HYPIE compression :', file.size, '→', optimized.size, 'octets');
-                return optimized;
+                videoStream.getTracks().forEach(t => t.stop());
+                if (!blob || !blob.size || blob.size >= file.size) return file;
+                return new File([blob], (file.name || 'hypie-video').replace(/\.[^.]+$/, '') + '.webm', { type: mime, lastModified: Date.now() });
             } catch (err) {
-                console.warn('HYPIE compression : fichier original conservé.', err);
-                if (typeof options.onError === 'function') options.onError(err);
+                console.warn('HYPIE video compression fallback:', err);
                 return file;
             } finally {
-                if (rafId) cancelAnimationFrame(rafId);
-                if (timeoutId) clearTimeout(timeoutId);
-                try { if (recorder && recorder.state !== 'inactive') recorder.stop(); } catch (_) {}
-                try { if (stream) stream.getTracks().forEach(track => track.stop()); } catch (_) {}
-                try { if (sourceStream) sourceStream.getTracks().forEach(track => track.stop()); } catch (_) {}
-                video.pause();
-                video.removeAttribute('src');
-                video.load();
-                URL.revokeObjectURL(sourceUrl);
+                video.pause(); video.src = ''; URL.revokeObjectURL(sourceUrl);
             }
         }
 
@@ -3288,48 +3177,20 @@
         }
 
         async function processVideoUpload(event) {
-            const file = event.target.files && event.target.files[0];
+            const file = event.target.files[0];
             if (!file) return;
-            hypieProgressStart();
-            if (!currentUser || !currentUser.authId) {
-                hypieProgressHide();
-                showToast('Connecte-toi avant de publier une vidéo.');
-                event.target.value = '';
-                return;
-            }
-            if (file.size > 250 * 1024 * 1024) {
-                hypieProgressHide();
-                showToast('Vidéo trop lourde : 250 Mo maximum avant optimisation.');
+            if (file.size > 250 * 1024 * 1024) { showToast('Vidéo trop lourde : 250 Mo maximum avant compression.'); event.target.value=''; return; }
+            showToast('Optimisation de la vidéo en cours…');
+            const optimizedFile = await compressHypieVideo(file, { maxSide: 1280, bitrate: 1400000 });
+            if (optimizedFile.size > 50 * 1024 * 1024) {
+                showToast('Vidéo trop lourde : 50 Mo maximum.');
                 event.target.value = '';
                 return;
             }
 
-            let optimizedFile = file;
-            try {
-                hypieProgressUpdate(0, 'Optimisation de la vidéo', 'Compression en cours… garde HYPIE ouvert.', false);
-                optimizedFile = await compressHypieVideo(file, {
-                    maxSide: 1280,
-                    bitrate: 1000000,
-                    minSizeToCompress: 8 * 1024 * 1024,
-                    onProgress: percent => hypieProgressUpdate(percent, 'Optimisation de la vidéo', 'Compression de la vidéo… garde HYPIE ouvert.', false),
-                    onError: err => hypieProgressUpdate(0, 'Optimisation impossible', (err && err.message ? err.message : 'Le navigateur ne peut pas compresser cette vidéo.') + ' — fichier original conservé.', true)
-                });
-                hypieProgressUpdate(100, 'Optimisation terminée', `Fichier prêt : ${formatMediaSize(optimizedFile.size)}`, false);
-            } catch (compressionError) {
-                console.warn('HYPIE optimisation :', compressionError);
-                optimizedFile = file;
-                hypieProgressUpdate(100, 'Optimisation ignorée', 'Le fichier original sera utilisé.', false);
-            }
+            const now = new Date();
+            const todayStr = now.toDateString();
 
-            const MAX_UPLOAD_SIZE = 50 * 1024 * 1024;
-            if (optimizedFile.size > MAX_UPLOAD_SIZE) {
-                hypieProgressHide();
-                showToast(`Vidéo encore trop lourde après optimisation (${formatMediaSize(optimizedFile.size)}). Maximum : 50 Mo. Essaie une vidéo plus courte.`);
-                event.target.value = '';
-                return;
-            }
-
-            const todayStr = new Date().toDateString();
             const userTodayPosts = posts.filter(p => {
                 if (p.username !== currentUser.username) return false;
                 const postDate = new Date(p.createdAt || p.id);
@@ -3337,45 +3198,32 @@
             });
 
             if (userTodayPosts.length >= 3) {
-                hypieProgressHide();
-                showToast('Limite atteinte : 3 vidéos max par jour !');
-                event.target.value = '';
+                showToast("Limite atteinte : 3 vidéos max par jour !");
+                document.getElementById('video-file-input').value = '';
                 return;
             }
 
-            const desc = document.getElementById('video-desc').value.trim() || 'Nouvelle vidéo Hypie 🚀';
+            const desc = document.getElementById('video-desc').value.trim() || "Nouvelle vidéo Hypie 🚀";
             let videoUrl;
             let savedPost;
             try {
-                hypieProgressUpdate(0, 'Envoi de la vidéo', `Transfert de ${formatMediaSize(optimizedFile.size)} vers HYPIE… la barre reste animée pendant le transfert.`, true);
-                showToast(`Envoi de la vidéo (${formatMediaSize(optimizedFile.size)})…`);
                 videoUrl = await uploadHypieMedia('posts', currentUser.authId, optimizedFile, 'video');
                 const { data: postRow, error: postError } = await sb.from('posts').insert({
-                    author_id: currentUser.authId,
-                    caption: desc,
-                    post_type: 'video',
-                    status: 'published'
+                    author_id: currentUser.authId, caption: desc, post_type: 'video', status: 'published'
                 }).select('id, created_at').single();
                 if (postError) throw postError;
                 savedPost = postRow;
-
                 const { error: mediaError } = await sb.from('post_media').insert({
-                    post_id: postRow.id,
-                    media_url: videoUrl,
-                    media_type: 'video',
-                    file_size: optimizedFile.size
+                    post_id: postRow.id, media_url: videoUrl, media_type: 'video', file_size: optimizedFile.size
                 });
                 if (mediaError) throw mediaError;
             } catch (saveError) {
                 console.error('Publication Supabase:', saveError);
-                hypieProgressHide();
                 showToast('Échec de publication : ' + ((saveError && saveError.message) || saveError) + ' (' + ((saveError && (saveError.code || saveError.statusCode)) || '-') + ')');
                 event.target.value = '';
                 return;
             }
 
-            hypieProgressUpdate(100, 'Publication terminée', 'Ta vidéo est publiée sur HYPIE.', false);
-            setTimeout(hypieProgressHide, 1800);
             let challengeTitle = null;
 
             if (selectedChallengeForUpload) {
@@ -3657,10 +3505,10 @@
                         <button class="action-btn" onclick="toggleSearchOverlay()">
                             🔍
                         </button>
-                        <button class="action-btn ${(post.likedBy || []).includes(currentUser?.username) ? 'liked' : ''}" onclick="toggleLikeById(${post.id}, this)">
+                        <button class="action-btn ${(post.likedBy || []).includes(currentUser?.username) ? 'liked' : ''}" onclick="toggleLikeById('${post.id}', this)">
                             ♥ <span class="like-count">${post.likes}</span>
                         </button>
-                        <button class="action-btn" onclick="openComments(${post.id})">
+                        <button class="action-btn" onclick="openComments('${post.id}')">
                             💬 <span class="comment-count">${post.comments.length}</span>
                         </button>
                     </div>
@@ -3688,22 +3536,62 @@
 
         async function toggleLikeById(postId, btn) {
             const post = posts.find(item => String(item.id) === String(postId));
-            if (!post || !currentUser) { showToast("Connecte-toi pour envoyer un J'aime."); return; }
-            if (!Array.isArray(post.likedBy)) post.likedBy = [];
-            if (post.likedBy.includes(currentUser.username)) { showToast("Tu as déjà aimé cette vidéo."); return; }
-            const { error } = await sb.from('likes').insert({ post_id: post.id, user_id: currentUser.authId });
-            if (error) {
-                console.error('Like Supabase:', error);
-                showToast(error.code === '23505' ? "Tu as déjà aimé cette vidéo." : "J'aime non enregistré.");
+            if (!post || !currentUser) {
+                showToast("Connecte-toi pour envoyer un J'aime.");
                 return;
             }
-            post.likedBy.push(currentUser.username);
-            post.likes = (Number(post.likes) || 0) + 1;
-            btn.classList.add('liked');
-            const count = btn.querySelector('.like-count');
-            if (count) count.textContent = post.likes;
-            // Le transfert de 0.0001 HYPEE sera activé avec le portefeuille serveur sécurisé.
-            showToast("J'aime enregistré !");
+
+            if (!Array.isArray(post.likedBy)) post.likedBy = [];
+            if (post.likedBy.includes(currentUser.username)) {
+                showToast("Tu as déjà aimé cette vidéo.");
+                return;
+            }
+
+            // Évite les doubles clics pendant l'appel sécurisé à Supabase.
+            if (btn) btn.disabled = true;
+
+            try {
+                // Le serveur débite 0.0001 HYPEE et crédite le créateur
+                // dans une seule transaction SQL atomique.
+                const { data, error } = await sb.rpc('send_paid_like', {
+                    p_post_id: post.id
+                });
+
+                if (error) {
+                    console.error('HYPEE paid like:', error);
+                    const message = (error.message || '').toLowerCase();
+
+                    if (message.includes('solde hypee insuffisant')) {
+                        showToast("Solde HYPEE insuffisant pour envoyer ce J'aime.");
+                    } else if (message.includes('déjà aimé') || message.includes('already')) {
+                        showToast("Tu as déjà aimé cette vidéo.");
+                    } else if (message.includes('propre publication')) {
+                        showToast("Tu ne peux pas aimer ta propre vidéo.");
+                    } else if (message.includes('publication introuvable')) {
+                        showToast("Cette publication n'est plus disponible.");
+                    } else {
+                        showToast("J'aime non enregistré. Réessaie.");
+                    }
+                    return;
+                }
+
+                post.likedBy.push(currentUser.username);
+                post.likes = (Number(post.likes) || 0) + 1;
+
+                if (btn) {
+                    btn.classList.add('liked');
+                    const count = btn.querySelector('.like-count');
+                    if (count) count.textContent = post.likes;
+                }
+
+                showToast("J'aime envoyé ! 0.0001 HYPEE transféré.");
+                console.log('Référence du transfert HYPEE :', data);
+            } catch (err) {
+                console.error('Erreur inattendue J’aime HYPEE:', err);
+                showToast("Connexion impossible. Aucun J'aime confirmé.");
+            } finally {
+                if (btn) btn.disabled = false;
+            }
         }
 
         // Compatibilité si un ancien bouton appelle encore toggleLike(index, bouton).
@@ -4790,18 +4678,5 @@
             setTimeout(() => { toast.style.display = 'none'; }, 3000);
         }
     </script>
- <style>
-#hypie-upload-progress{display:none;position:fixed;z-index:2147483000;left:12px;right:12px;bottom:88px;max-width:520px;margin:auto;padding:14px 16px;background:#171717;color:#fff;border:1px solid rgba(255,255,255,.16);border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.28);font:14px system-ui,sans-serif}
-#hypie-upload-progress .hypie-progress-head{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:10px}
-#hypie-progress-title{font-size:14px}#hypie-progress-value{font-weight:700;white-space:nowrap}
-#hypie-upload-progress .hypie-progress-track{height:8px;overflow:hidden;background:rgba(255,255,255,.2);border-radius:20px}
-#hypie-progress-fill{height:100%;width:0;background:#27c77a;border-radius:20px;transition:width .2s ease}
-#hypie-progress-fill.indeterminate{width:38%;animation:hypieProgressMove 1.15s ease-in-out infinite alternate}
-#hypie-progress-detail{margin-top:8px;font-size:12px;color:rgba(255,255,255,.78)}
-@keyframes hypieProgressMove{from{transform:translateX(0)}to{transform:translateX(165%)}}
-@media(max-width:700px){#hypie-upload-progress{bottom:82px;left:10px;right:10px;padding:13px 14px}}
-@media(prefers-reduced-motion:reduce){#hypie-progress-fill{transition:none}#hypie-progress-fill.indeterminate{animation:none;width:65%}}
-</style>
-
-</body>
+ </body>
 </html>
