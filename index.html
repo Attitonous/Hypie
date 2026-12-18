@@ -1918,6 +1918,8 @@
         let dmSeq = 0;
         let novelties = [];        // nouveautés globales : { id, tab, kind, by, to, ref }
         let noveltySeq = 0;
+        let dbNotifications = [];  // notifications persistantes chargées depuis Supabase
+        let notificationsRefreshTimer = null;
         let announcements = [];    // nouveautés publiées par l'admin
         let products = [];         // boutique : seul l'admin publie { id, name, price, icon, imgUrl }
         let productSeq = 0;
@@ -2060,7 +2062,7 @@
             setDot('dot-gamification', hasNovelty(n => n.tab === 'gamification-view')); 
             setDot('dot-profile', hasNovelty(n => n.tab === 'profile-view'));
             setDot('dot-chat', totalUnread() > 0);
-            setDot('dot-news-btn', hasNovelty(n => n.kind === 'news'));
+            setDot('dot-news-btn', dbNotifications.some(n => !n.is_read) || hasNovelty(n => n.kind === 'news'));
             setDot('dot-skate-btn', hasNovelty(n => n.kind === 'skate'));
             setDot('dot-admin-btn', hasNovelty(n => n.kind === 'order'));
         }
@@ -2074,6 +2076,58 @@
         const SUPABASE_URL = 'https://foadsocyngwvhwnbuwxv.supabase.co';
         const SUPABASE_ANON_KEY = 'sb_publishable_c-XuA1Gkq00pSSFKg9A2Gw_JJ1QaInD'; // clé publique publishable
         const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+        // Notifications persistantes : lecture limitée au compte authentifié.
+        async function loadDbNotifications(options = {}) {
+            if (!currentUser || !currentUser.authId) return [];
+            const { data, error } = await sb.from('notifications')
+                .select('id, user_id, actor_id, post_id, type, title, message, reference, is_read, created_at, metadata')
+                .eq('user_id', currentUser.authId)
+                .order('created_at', { ascending: false })
+                .limit(50);
+            if (error) {
+                console.error('Chargement des notifications HYPIE:', error);
+                if (!options.silent) showToast('Impossible de charger les notifications.');
+                return dbNotifications;
+            }
+
+            const rows = data || [];
+            const actorIds = [...new Set(rows.map(n => n.actor_id).filter(Boolean))];
+            const actorMap = {};
+            if (actorIds.length) {
+                const { data: actors, error: actorError } = await sb.from('profiles')
+                    .select('id, username, full_name, avatar_url').in('id', actorIds);
+                if (actorError) console.warn('Profils des auteurs de notifications:', actorError);
+                (actors || []).forEach(a => { actorMap[a.id] = a; });
+            }
+            dbNotifications = rows.map(n => ({ ...n, actor: actorMap[n.actor_id] || null }));
+            refreshNoveltyDots();
+            const modal = document.getElementById('news-modal');
+            if (modal && modal.classList.contains('open')) renderNews();
+            return dbNotifications;
+        }
+
+        function startNotificationsRefresh() {
+            if (notificationsRefreshTimer) clearInterval(notificationsRefreshTimer);
+            loadDbNotifications({ silent: true });
+            notificationsRefreshTimer = setInterval(() => {
+                if (currentUser) loadDbNotifications({ silent: true });
+            }, 20000);
+        }
+
+        async function markDbNotificationsRead() {
+            if (!currentUser || !currentUser.authId) return;
+            const unreadIds = dbNotifications.filter(n => !n.is_read).map(n => n.id);
+            if (!unreadIds.length) return;
+            const { error } = await sb.from('notifications').update({ is_read: true })
+                .eq('user_id', currentUser.authId).in('id', unreadIds);
+            if (error) {
+                console.error('Marquage des notifications comme lues:', error);
+                return;
+            }
+            dbNotifications = dbNotifications.map(n => unreadIds.includes(n.id) ? { ...n, is_read: true } : n);
+            refreshNoveltyDots();
+        }
 
         // Persistance HYPIE : Auth, profils, publications, médias et portefeuille HYPEE.
         // Les soldes sont lus depuis wallets et modifiés uniquement par des RPC sécurisées.
@@ -2303,6 +2357,7 @@
             renderPurchaseHistory();
             applyRoleUI();
             refreshNoveltyDots();
+            startNotificationsRefresh();
         }
 
         function applyRoleUI() {
@@ -2315,6 +2370,8 @@
         }
 
         async function logout() {
+            if (notificationsRefreshTimer) { clearInterval(notificationsRefreshTimer); notificationsRefreshTimer = null; }
+            dbNotifications = [];
             if (currentUser) {
                 currentUser.balance = currentHypeeBalance;
             }
@@ -4108,12 +4165,15 @@
         }
 
         /* --- NOUVEAUTÉS PUBLIÉES PAR L'ADMIN --- */
-        function openNews() {
+        async function openNews() {
             if (!currentUser) return;
             document.getElementById('news-admin-form').style.display = currentUser.isAdmin ? 'flex' : 'none';
-            markNoveltySeen(n => true);
-            renderNews();
             document.getElementById('news-modal').classList.add('open');
+            await loadDbNotifications({ silent: false });
+            renderNews();
+            markNoveltySeen(n => true);
+            await markDbNotificationsRead();
+            renderNews();
         }
 
         function closeNews() {
@@ -4153,6 +4213,46 @@
             activityTitle.textContent = 'Activités de ton compte';
             activityTitle.style.cssText = 'font-size:13px;color:#aaa;margin:8px 0;';
             list.appendChild(activityTitle);
+
+            if (dbNotifications.length) {
+                dbNotifications.forEach(n => {
+                    const row = document.createElement('div');
+                    row.className = 'session-card';
+                    row.style.cssText = 'display:flex;align-items:center;gap:10px;';
+                    const avatar = document.createElement('div');
+                    avatar.className = 'avatar';
+                    avatar.style.cssText = 'width:36px;height:36px;min-width:36px;margin:0;font-size:13px;';
+                    const actor = n.actor;
+                    const actorName = actor ? (actor.full_name || actor.username || 'Membre HYPIE') : '';
+                    if (actor && actor.avatar_url) {
+                        avatar.style.backgroundImage = `url("${actor.avatar_url.replace(/\"/g, '')}")`;
+                        avatar.textContent = '';
+                    } else {
+                        avatar.textContent = actorName ? actorName.charAt(0).toUpperCase() : '🔔';
+                    }
+                    const content = document.createElement('div');
+                    content.style.cssText = 'display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;';
+                    const title = document.createElement('strong');
+                    title.textContent = n.title || 'Notification HYPIE';
+                    const message = document.createElement('small');
+                    message.style.cssText = 'color:#ddd;line-height:1.4;';
+                    message.textContent = n.message || '';
+                    const meta = document.createElement('small');
+                    meta.style.color = '#888';
+                    const dateText = n.created_at ? new Date(n.created_at).toLocaleString('fr-FR') : '';
+                    meta.textContent = (actorName ? actorName + ' · ' : '') + dateText;
+                    content.append(title, message, meta);
+                    row.append(avatar, content);
+                    if (!n.is_read) {
+                        const badge = document.createElement('span');
+                        badge.className = 'admin-chip pending';
+                        badge.textContent = 'Nouveau';
+                        row.appendChild(badge);
+                    }
+                    list.appendChild(row);
+                });
+            }
+
             const incoming = novelties.filter(n => currentUser && n.by !== currentUser.username && (!n.to || n.to === currentUser.username))
                 .sort((a,b) => b.id-a.id);
             const labels = {follower:'Nouvel abonné',order:'Nouvelle commande à traiter',transfer:'Transfert HYPEE reçu',balance:'Mouvement de solde',product:'Nouveau produit en boutique',challenge:'Nouveau défi publié',news:'Nouvelle annonce HYPIE',gamification:'Nouvelle activité Gamification',gamification_edit:'Un participant a envoyé son édit', 'order-update':'Mise à jour de commande',skate:'Nouvelle session de skate'};
