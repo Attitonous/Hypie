@@ -1808,6 +1808,14 @@
      <input id="hypee-buy-contact" class="session-input" type="text" maxlength="80" placeholder="Contact / précision pour le paiement (facultatif)">
      <button type="button" class="challenge-btn" onclick="requestHypeePurchase()">Envoyer une demande d'achat</button>
      <small style="color:#888;line-height:1.4;">La demande sera transmise à l'administration. Le crédit intervient après confirmation du paiement.</small>
+     <div style="height:1px;background:#292929;margin:8px 0;"></div>
+     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <div class="admin-subtitle">📜 Historique du portefeuille</div>
+      <button type="button" onclick="loadHypeeHistory()" style="background:#222;border:1px solid #444;color:#ddd;border-radius:7px;padding:6px 9px;font-size:11px;">Actualiser</button>
+     </div>
+     <div id="hypee-history-list" aria-live="polite" style="display:flex;flex-direction:column;gap:8px;max-height:220px;overflow-y:auto;">
+      <small style="color:#888;">Chargement de l'historique…</small>
+     </div>
     </div>
    </div>
    <div id="admin-modal" class="session-modal" role="dialog" aria-modal="true" aria-labelledby="admin-modal-title">
@@ -1900,6 +1908,9 @@
         let displayedUser = null;
 
         let currentHypeeBalance = 0.000000000;
+        let hypeeWalletLoaded = false;
+        let hypeeTransferInProgress = false;
+        let pendingHypeeTransferMemory = null;
         const hypeePerSecond = 1.0 / 86400.0;
 
         let posts = [];
@@ -2064,9 +2075,8 @@
         const SUPABASE_ANON_KEY = 'sb_publishable_c-XuA1Gkq00pSSFKg9A2Gw_JJ1QaInD'; // clé publique publishable
         const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
-        // Persistance HYPIE : Auth, profils, publications et médias.
-        // Les soldes HYPEE restent volontairement hors de cette première étape :
-        // ils devront être modifiés par une fonction serveur avec journal de transactions.
+        // Persistance HYPIE : Auth, profils, publications, médias et portefeuille HYPEE.
+        // Les soldes sont lus depuis wallets et modifiés uniquement par des RPC sécurisées.
         async function uploadHypieMedia(bucket, userId, file, prefix) {
             const ext = (file.type && file.type.includes('webm')) ? 'webm' :
                         (file.type && file.type.includes('mp4')) ? 'mp4' :
@@ -2249,6 +2259,7 @@
             );
             usersDB[u.username] = u;
             currentUser = u;
+            await loadHypeeWallet();
             try {
                 await loadHypiePosts();
             } catch (loadError) {
@@ -2692,6 +2703,104 @@
 
         // Pas de création automatique de HYPEE côté navigateur : un solde doit
         // provenir d'opérations serveur vérifiables, jamais d'un simple timer client.
+
+        async function loadHypeeWallet() {
+            if (!currentUser || !currentUser.authId) return false;
+            hypeeWalletLoaded = false;
+            const { data, error } = await sb
+                .from('wallets')
+                .select('id, balance, currency')
+                .eq('user_id', currentUser.authId)
+                .eq('currency', 'HYPEE')
+                .maybeSingle();
+
+            if (error || !data) {
+                console.error('Chargement portefeuille HYPEE:', error || 'Portefeuille introuvable');
+                currentHypeeBalance = 0;
+                currentUser.balance = 0;
+                updateBalanceUI();
+                showToast('Portefeuille HYPEE indisponible. Les transferts sont désactivés.');
+                return false;
+            }
+
+            currentHypeeBalance = Number(data.balance) || 0;
+            currentUser.balance = currentHypeeBalance;
+            hypeeWalletLoaded = true;
+            updateBalanceUI();
+            return true;
+        }
+
+        function formatHypeeTransactionType(type) {
+            const labels = {
+                video_reward_credit: 'Récompense vidéo',
+                paid_like_debit: 'J’aime envoyé',
+                paid_like_credit: 'J’aime reçu',
+                transfer_debit: 'Transfert envoyé',
+                transfer_credit: 'Transfert reçu',
+                mining_credit: 'Minage',
+                purchase_debit: 'Achat',
+                challenge_credit: 'Récompense de défi',
+                admin_credit: 'Crédit administrateur',
+                admin_debit: 'Débit administrateur',
+                refund_credit: 'Remboursement'
+            };
+            return labels[type] || String(type || 'Opération').replaceAll('_', ' ');
+        }
+
+        async function loadHypeeHistory() {
+            const list = document.getElementById('hypee-history-list');
+            if (!list || !currentUser) return;
+            list.replaceChildren();
+            const loading = document.createElement('small');
+            loading.style.color = '#888';
+            loading.textContent = 'Chargement de l’historique…';
+            list.appendChild(loading);
+
+            const { data, error } = await sb
+                .from('transactions')
+                .select('id, amount, transaction_type, status, description, created_at, reference')
+                .eq('user_id', currentUser.authId)
+                .order('created_at', { ascending: false })
+                .limit(30);
+
+            list.replaceChildren();
+            if (error) {
+                console.error('Historique HYPEE:', error);
+                const msg = document.createElement('small');
+                msg.style.color = '#ff8a8a';
+                msg.textContent = 'Impossible de charger l’historique. Vérifie les droits de lecture.';
+                list.appendChild(msg);
+                return;
+            }
+            if (!data || data.length === 0) {
+                const empty = document.createElement('small');
+                empty.style.color = '#888';
+                empty.textContent = 'Aucune opération enregistrée.';
+                list.appendChild(empty);
+                return;
+            }
+
+            data.forEach(tx => {
+                const isCredit = String(tx.transaction_type || '').endsWith('_credit');
+                const row = document.createElement('div');
+                row.style.cssText = 'display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:9px;background:#151515;border:1px solid #292929;border-radius:9px;';
+                const left = document.createElement('div');
+                left.style.cssText = 'min-width:0;display:flex;flex-direction:column;gap:3px;';
+                const title = document.createElement('strong');
+                title.style.cssText = 'font-size:12px;color:#eee;';
+                title.textContent = formatHypeeTransactionType(tx.transaction_type);
+                const detail = document.createElement('small');
+                detail.style.cssText = 'font-size:10px;color:#888;line-height:1.35;overflow-wrap:anywhere;';
+                const date = tx.created_at ? new Date(tx.created_at).toLocaleString('fr-FR') : '';
+                detail.textContent = [tx.description || '', date, tx.status || ''].filter(Boolean).join(' · ');
+                left.append(title, detail);
+                const amount = document.createElement('strong');
+                amount.style.cssText = 'font-size:12px;white-space:nowrap;color:' + (isCredit ? '#a3e635' : '#ff8a8a') + ';';
+                amount.textContent = (isCredit ? '+' : (String(tx.transaction_type || '').endsWith('_debit') ? '−' : '')) + Number(tx.amount || 0).toFixed(9) + ' H';
+                row.append(left, amount);
+                list.appendChild(row);
+            });
+        }
 
         function updateBalanceUI() {
             const formatted = currentHypeeBalance.toFixed(9) + " HYPEE";
@@ -4093,30 +4202,134 @@
         }
 
         /* --- TABLEAU D'ADMINISTRATION --- */
-        function openHypeeActions() {
-            if (!currentUser) { showToast("Connecte-toi pour envoyer des HYPEE."); return; }
+        async function openHypeeActions() {
+            if (!currentUser) { showToast("Connecte-toi pour accéder au portefeuille HYPEE."); return; }
+            await loadHypeeWallet();
             document.getElementById('hypee-modal-balance').textContent = currentHypeeBalance.toFixed(9) + ' HYPEE';
             document.getElementById('hypee-recipient-handle').value = '';
             document.getElementById('hypee-send-amount').value = '';
             document.getElementById('hypee-buy-amount').value = '';
             document.getElementById('hypee-buy-contact').value = '';
             document.getElementById('hypee-actions-modal').classList.add('open');
+            await loadHypeeHistory();
         }
         function closeHypeeActions() { document.getElementById('hypee-actions-modal').classList.remove('open'); }
-        function sendHypee() {
-            if (!currentUser) return;
+
+        function createHypeeRequestId() {
+            if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+            if (!window.crypto || !window.crypto.getRandomValues) throw new Error('Génération sécurisée de référence indisponible.');
+            const bytes = new Uint8Array(16);
+            window.crypto.getRandomValues(bytes);
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+            return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+        }
+
+        async function sendHypee() {
+            if (!currentUser || !currentUser.authId) return;
+            if (hypeeTransferInProgress) return;
+            if (!hypeeWalletLoaded && !(await loadHypeeWallet())) return;
+
             const handle = document.getElementById('hypee-recipient-handle').value.trim().replace(/^@+/, '').toLowerCase();
-            const to = Object.keys(usersDB).find(u => u.toLowerCase() === handle);
             const amount = Number(document.getElementById('hypee-send-amount').value);
-            if (!to || !usersDB[to] || to === currentUser.username || usersDB[to].isAdmin || usersDB[to].banned || !Number.isFinite(amount) || amount <= 0) { showToast('Saisis un @nom de profil valide et un montant positif.'); return; }
-            if (!adjustBalance(currentUser.username, -amount)) { showToast('Solde HYPEE insuffisant.'); return; }
-            adjustBalance(to, amount);
-            hypeeTransfers.unshift({ from: currentUser.username, to, amount, ts: Date.now() });
-            pushNovelty('profile-view', 'transfer', to);
-            document.getElementById('hypee-send-amount').value = '';
-            document.getElementById('hypee-modal-balance').textContent = currentHypeeBalance.toFixed(9) + ' HYPEE';
-            showToast(`${amount.toFixed(9)} HYPEE envoyés à @${to}.`);
-            closeHypeeActions();
+            if (!handle || !Number.isFinite(amount) || amount <= 0 || !Number.isFinite(amount * 1e9) || Math.abs(amount * 1e9 - Math.round(amount * 1e9)) > 1e-5) {
+                showToast('Saisis un profil valide et un montant positif avec 9 décimales maximum.');
+                return;
+            }
+            if (amount > currentHypeeBalance) {
+                showToast('Solde HYPEE insuffisant.');
+                return;
+            }
+
+            const { data: recipient, error: recipientError } = await sb
+                .from('profiles')
+                .select('id, username, status')
+                .ilike('username', handle)
+                .maybeSingle();
+
+            if (recipientError || !recipient) {
+                console.error('Recherche destinataire HYPEE:', recipientError);
+                showToast('Profil destinataire introuvable. Vérifie son @pseudo.');
+                return;
+            }
+            if (recipient.id === currentUser.authId) {
+                showToast('Tu ne peux pas envoyer des HYPEE à ton propre compte.');
+                return;
+            }
+            if (recipient.status === 'banned') {
+                showToast('Ce compte ne peut pas recevoir de HYPEE.');
+                return;
+            }
+
+            const confirmed = window.confirm(`Confirmer l’envoi de ${amount.toFixed(9)} HYPEE à @${recipient.username} ?
+
+Cette opération sera enregistrée dans l’historique et ne pourra pas être annulée depuis l’application.`);
+            if (!confirmed) return;
+
+            hypeeTransferInProgress = true;
+            const sendButton = document.querySelector('#hypee-actions-modal button[onclick="sendHypee()"]');
+            if (sendButton) { sendButton.disabled = true; sendButton.textContent = 'Envoi en cours…'; }
+            let pendingTransfer = pendingHypeeTransferMemory;
+            const pendingStorageKey = 'hypie_pending_transfer_' + currentUser.authId;
+            try {
+                const saved = window.localStorage.getItem(pendingStorageKey);
+                if (saved) pendingTransfer = JSON.parse(saved);
+            } catch (storageError) {
+                console.warn('Stockage local indisponible pour la reprise du transfert:', storageError);
+            }
+            if (pendingTransfer && (pendingTransfer.receiver_id !== recipient.id || Number(pendingTransfer.amount) !== amount)) {
+                showToast('Une tentative précédente reste à confirmer. Réessaie avec le même destinataire et le même montant.');
+                hypeeTransferInProgress = false;
+                if (sendButton) { sendButton.disabled = false; sendButton.textContent = 'Confirmer l’envoi'; }
+                return;
+            }
+            if (!pendingTransfer) {
+                pendingTransfer = { request_id: createHypeeRequestId(), receiver_id: recipient.id, amount };
+                pendingHypeeTransferMemory = pendingTransfer;
+                try { window.localStorage.setItem(pendingStorageKey, JSON.stringify(pendingTransfer)); } catch (storageError) {}
+            }
+            const requestId = pendingTransfer.request_id;
+            try {
+                const { data, error } = await sb.rpc('transfer_hypee', {
+                    p_receiver_id: recipient.id,
+                    p_amount: amount,
+                    p_request_id: requestId
+                });
+                if (error) {
+                    console.error('Transfert HYPEE:', error);
+                    const msg = (error.message || '').toLowerCase();
+                    if (msg.includes('solde hypee insuffisant')) {
+                        showToast('Solde HYPEE insuffisant.');
+                        pendingHypeeTransferMemory = null;
+                        try { window.localStorage.removeItem(pendingStorageKey); } catch (storageError) {}
+                    } else if (msg.includes('portefeuille hypee introuvable')) {
+                        showToast('Le portefeuille du destinataire est indisponible.');
+                        pendingHypeeTransferMemory = null;
+                        try { window.localStorage.removeItem(pendingStorageKey); } catch (storageError) {}
+                    } else showToast('Transfert non confirmé. Réessaie avec les mêmes paramètres pour éviter un doublon.');
+                    await loadHypeeWallet();
+                    await loadHypeeHistory();
+                    return;
+                }
+
+                pendingHypeeTransferMemory = null;
+                try { window.localStorage.removeItem(pendingStorageKey); } catch (storageError) {}
+                await loadHypeeWallet();
+                await loadHypeeHistory();
+                document.getElementById('hypee-modal-balance').textContent = currentHypeeBalance.toFixed(9) + ' HYPEE';
+                document.getElementById('hypee-send-amount').value = '';
+                showToast(`${amount.toFixed(9)} HYPEE envoyés à @${recipient.username}.`);
+                console.log('Référence transfert HYPEE :', data);
+            } catch (err) {
+                console.error('Erreur transfert HYPEE:', err);
+                showToast('Connexion interrompue. Réessaie avec le même destinataire et le même montant : la référence sera réutilisée.');
+                await loadHypeeWallet();
+                await loadHypeeHistory();
+            } finally {
+                hypeeTransferInProgress = false;
+                if (sendButton) { sendButton.disabled = false; sendButton.textContent = 'Confirmer l’envoi'; }
+            }
         }
         function requestHypeePurchase() {
             if (!currentUser) return;
