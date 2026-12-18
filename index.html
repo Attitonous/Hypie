@@ -1565,7 +1565,7 @@
       <h4>🏆 Lancer un Défi</h4>
       <input type="text" id="challenge-title-input" class="challenge-input" placeholder="Titre du défi"> <input type="text" id="challenge-desc-input" class="challenge-input" placeholder="Description / Règles du défi">
       <div class="challenge-row">
-       <input type="number" id="challenge-reward-input" class="challenge-input" placeholder="Récompense (HYPEE)" step="0.1" min="0"> <input type="number" id="challenge-duration-input" class="challenge-input" placeholder="Durée (en jours)" min="1">
+       <input type="number" id="challenge-reward-input" class="challenge-input" placeholder="Récompense (HYPEE)" step="0.000000001" min="0.000000001"> <input type="number" id="challenge-duration-input" class="challenge-input" placeholder="Durée (en jours)" min="1">
       </div>
       <button class="challenge-btn" onclick="createChallenge()">Lancer le Challenge</button>
      </div>
@@ -1918,8 +1918,6 @@
         let dmSeq = 0;
         let novelties = [];        // nouveautés globales : { id, tab, kind, by, to, ref }
         let noveltySeq = 0;
-        let dbNotifications = [];  // notifications persistantes chargées depuis Supabase
-        let notificationsRefreshTimer = null;
         let announcements = [];    // nouveautés publiées par l'admin
         let products = [];         // boutique : seul l'admin publie { id, name, price, icon, imgUrl }
         let productSeq = 0;
@@ -2062,7 +2060,7 @@
             setDot('dot-gamification', hasNovelty(n => n.tab === 'gamification-view')); 
             setDot('dot-profile', hasNovelty(n => n.tab === 'profile-view'));
             setDot('dot-chat', totalUnread() > 0);
-            setDot('dot-news-btn', dbNotifications.some(n => !n.is_read) || hasNovelty(n => n.kind === 'news'));
+            setDot('dot-news-btn', hasNovelty(n => n.kind === 'news'));
             setDot('dot-skate-btn', hasNovelty(n => n.kind === 'skate'));
             setDot('dot-admin-btn', hasNovelty(n => n.kind === 'order'));
         }
@@ -2076,58 +2074,6 @@
         const SUPABASE_URL = 'https://foadsocyngwvhwnbuwxv.supabase.co';
         const SUPABASE_ANON_KEY = 'sb_publishable_c-XuA1Gkq00pSSFKg9A2Gw_JJ1QaInD'; // clé publique publishable
         const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-
-        // Notifications persistantes : lecture limitée au compte authentifié.
-        async function loadDbNotifications(options = {}) {
-            if (!currentUser || !currentUser.authId) return [];
-            const { data, error } = await sb.from('notifications')
-                .select('id, user_id, actor_id, post_id, type, title, message, reference, is_read, created_at, metadata')
-                .eq('user_id', currentUser.authId)
-                .order('created_at', { ascending: false })
-                .limit(50);
-            if (error) {
-                console.error('Chargement des notifications HYPIE:', error);
-                if (!options.silent) showToast('Impossible de charger les notifications.');
-                return dbNotifications;
-            }
-
-            const rows = data || [];
-            const actorIds = [...new Set(rows.map(n => n.actor_id).filter(Boolean))];
-            const actorMap = {};
-            if (actorIds.length) {
-                const { data: actors, error: actorError } = await sb.from('profiles')
-                    .select('id, username, full_name, avatar_url').in('id', actorIds);
-                if (actorError) console.warn('Profils des auteurs de notifications:', actorError);
-                (actors || []).forEach(a => { actorMap[a.id] = a; });
-            }
-            dbNotifications = rows.map(n => ({ ...n, actor: actorMap[n.actor_id] || null }));
-            refreshNoveltyDots();
-            const modal = document.getElementById('news-modal');
-            if (modal && modal.classList.contains('open')) renderNews();
-            return dbNotifications;
-        }
-
-        function startNotificationsRefresh() {
-            if (notificationsRefreshTimer) clearInterval(notificationsRefreshTimer);
-            loadDbNotifications({ silent: true });
-            notificationsRefreshTimer = setInterval(() => {
-                if (currentUser) loadDbNotifications({ silent: true });
-            }, 20000);
-        }
-
-        async function markDbNotificationsRead() {
-            if (!currentUser || !currentUser.authId) return;
-            const unreadIds = dbNotifications.filter(n => !n.is_read).map(n => n.id);
-            if (!unreadIds.length) return;
-            const { error } = await sb.from('notifications').update({ is_read: true })
-                .eq('user_id', currentUser.authId).in('id', unreadIds);
-            if (error) {
-                console.error('Marquage des notifications comme lues:', error);
-                return;
-            }
-            dbNotifications = dbNotifications.map(n => unreadIds.includes(n.id) ? { ...n, is_read: true } : n);
-            refreshNoveltyDots();
-        }
 
         // Persistance HYPIE : Auth, profils, publications, médias et portefeuille HYPEE.
         // Les soldes sont lus depuis wallets et modifiés uniquement par des RPC sécurisées.
@@ -2204,6 +2150,89 @@
                     if (post) { post.likes++; if (likerProfiles[l.user_id]) post.likedBy.push(likerProfiles[l.user_id]); }
                 });
             }
+        }
+
+        // ===== CHALLENGES SUPABASE =====
+        function escapeChallengeText(value) {
+            return String(value ?? '').replace(/[&<>"']/g, ch => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            }[ch]));
+        }
+
+        async function loadHypieChallenges() {
+            if (!currentUser || !currentUser.authId) return [];
+
+            const { data: rows, error } = await sb.from('hypie_challenges')
+                .select('id, creator_id, title, description, category, status, reward_amount, max_participants, starts_at, ends_at, created_at')
+                .order('created_at', { ascending: false }).limit(100);
+            if (error) throw error;
+
+            const challengeRows = rows || [];
+            const challengeIds = challengeRows.map(c => c.id);
+            const creatorIds = [...new Set(challengeRows.map(c => c.creator_id).filter(Boolean))];
+            const profileIds = new Set(creatorIds);
+
+            let ownParticipants = [];
+            if (challengeIds.length) {
+                const { data, error: participantError } = await sb.from('hypie_challenge_participants')
+                    .select('id, challenge_id, status')
+                    .eq('user_id', currentUser.authId)
+                    .in('challenge_id', challengeIds);
+                if (participantError) throw participantError;
+                ownParticipants = data || [];
+            }
+
+            const ownChallengeIds = challengeRows.filter(c => c.creator_id === currentUser.authId).map(c => c.id);
+            let organizerSubmissions = [];
+            if (ownChallengeIds.length) {
+                const { data, error: submissionError } = await sb.from('hypie_challenge_submissions')
+                    .select('id, challenge_id, participant_id, user_id, post_id, proof_text, media_url, status, submitted_at')
+                    .in('challenge_id', ownChallengeIds)
+                    .order('submitted_at', { ascending: true });
+                if (submissionError) throw submissionError;
+                organizerSubmissions = data || [];
+                organizerSubmissions.forEach(row => profileIds.add(row.user_id));
+            }
+
+            let profileMap = {};
+            if (profileIds.size) {
+                const { data: profiles, error: profileError } = await sb.from('profiles')
+                    .select('id, username').in('id', [...profileIds]);
+                if (profileError) throw profileError;
+                (profiles || []).forEach(profile => { profileMap[profile.id] = profile.username || 'membre'; });
+            }
+
+            const participantMap = {};
+            ownParticipants.forEach(row => { participantMap[row.challenge_id] = row; });
+            const submissionsMap = {};
+            organizerSubmissions.forEach(row => {
+                (submissionsMap[row.challenge_id] ||= []).push({
+                    ...row, username: profileMap[row.user_id] || 'membre'
+                });
+            });
+
+            challenges = challengeRows.map(row => {
+                const ownParticipation = participantMap[row.id] || null;
+                const endsAt = row.ends_at ? new Date(row.ends_at) : null;
+                const daysLeft = endsAt ? Math.max(0, Math.ceil((endsAt.getTime() - Date.now()) / 86400000)) : null;
+                return {
+                    id: row.id,
+                    title: row.title,
+                    description: row.description || '',
+                    reward: Number(row.reward_amount) || 0,
+                    creator: profileMap[row.creator_id] || 'membre',
+                    creatorId: row.creator_id,
+                    status: row.status,
+                    paidOut: row.status === 'completed',
+                    daysLeft,
+                    endsAt: row.ends_at,
+                    participants: ownParticipation ? [currentUser.username] : [],
+                    participantId: ownParticipation?.id || null,
+                    participantStatus: ownParticipation?.status || null,
+                    submissions: submissionsMap[row.id] || []
+                };
+            });
+            return challenges;
         }
 
         function authErrorMsg(error) {
@@ -2320,6 +2349,12 @@
                 console.error('Chargement du fil Supabase:', loadError);
                 showToast('Connecté, mais le fil n’a pas pu être chargé. Vérifie les règles RLS.');
             }
+            try {
+                await loadHypieChallenges();
+            } catch (challengeLoadError) {
+                console.error('Chargement des challenges Supabase:', challengeLoadError);
+                showToast('Les défis n’ont pas pu être chargés. Vérifie les politiques RLS.');
+            }
             initUserSession();
             showToast("Bienvenue !");
         }
@@ -2357,7 +2392,6 @@
             renderPurchaseHistory();
             applyRoleUI();
             refreshNoveltyDots();
-            startNotificationsRefresh();
         }
 
         function applyRoleUI() {
@@ -2370,8 +2404,6 @@
         }
 
         async function logout() {
-            if (notificationsRefreshTimer) { clearInterval(notificationsRefreshTimer); notificationsRefreshTimer = null; }
-            dbNotifications = [];
             if (currentUser) {
                 currentUser.balance = currentHypeeBalance;
             }
@@ -3108,7 +3140,11 @@
                 renderProducts();
                 renderPurchaseHistory();
             } else if (viewId === 'challenges-view') {
-                renderChallenges();
+                loadHypieChallenges().then(renderChallenges).catch(err => {
+                    console.error('Actualisation des challenges:', err);
+                    showToast('Impossible d’actualiser les défis.');
+                    renderChallenges();
+                });
             } else if (viewId === 'gamification-view') {
                 renderGamification();
             }
@@ -3123,90 +3159,169 @@
             }
         }
 
-        function createChallenge() {
+        async function createChallenge() {
             const titleInput = document.getElementById('challenge-title-input');
             const descInput = document.getElementById('challenge-desc-input');
             const rewardInput = document.getElementById('challenge-reward-input');
             const durationInput = document.getElementById('challenge-duration-input');
 
-            let title = titleInput.value.trim();
+            const title = titleInput.value.trim();
             const desc = descInput.value.trim();
-            const reward = parseFloat(rewardInput.value);
-            const durationDays = parseInt(durationInput.value);
+            const reward = Number(rewardInput.value);
+            const durationDays = Number.parseInt(durationInput.value, 10);
 
-            if (!currentUser) {
-                showToast("Connecte-toi pour lancer un défi.");
+            if (!currentUser || !currentUser.authId) {
+                showToast('Connecte-toi pour lancer un défi.');
                 return;
             }
-            if (!title || !desc || !Number.isFinite(reward) || reward < 0 || !Number.isInteger(durationDays) || durationDays < 1) {
-                showToast("Renseigne le titre, les règles, une récompense valide et une durée d'au moins 1 jour.");
+            if (!hypeeWalletLoaded) {
+                await loadHypeeWallet();
+                if (!hypeeWalletLoaded) return;
+            }
+            if (!title || !desc || !Number.isFinite(reward) || reward <= 0 || !Number.isInteger(durationDays) || durationDays < 1) {
+                showToast('Renseigne le titre, les règles, une récompense positive et une durée d’au moins 1 jour.');
                 return;
             }
             if (currentHypeeBalance < reward) {
-                showToast(`Solde insuffisant : il faut ${reward.toFixed(3)} HYPEE pour financer ce défi.`);
+                showToast(`Solde insuffisant : il faut ${reward.toFixed(9)} HYPEE pour financer ce défi.`);
                 return;
             }
 
-            // La récompense est mise en réserve en la débitant immédiatement du compte du créateur.
-            currentHypeeBalance = Math.max(0, currentHypeeBalance - reward);
-            currentUser.balance = currentHypeeBalance;
-            updateBalanceUI();
-
-            const newChallenge = {
-                id: Date.now(),
-                title: title,
+            const startsAt = new Date();
+            const endsAt = new Date(startsAt.getTime() + durationDays * 86400000);
+            const { data: created, error: createError } = await sb.from('hypie_challenges').insert({
+                creator_id: currentUser.authId,
+                title,
                 description: desc,
-                reward: reward,
-                daysLeft: durationDays,
-                creator: currentUser.username,
-                participants: [],
-                paidOut: false,
-                status: 'Ouvert'
-            };
+                category: 'skate',
+                status: 'draft',
+                reward_amount: reward,
+                starts_at: startsAt.toISOString(),
+                ends_at: endsAt.toISOString()
+            }).select('id').single();
 
-            challenges.unshift(newChallenge);
-            pushNovelty('challenges-view', 'challenge');
+            if (createError || !created) {
+                console.error('Création challenge:', createError);
+                showToast('Création impossible : ' + (createError?.message || 'erreur Supabase'));
+                return;
+            }
+
+            const { data: escrowId, error: fundingError } = await sb.rpc('fund_hypie_challenge', {
+                p_challenge_id: created.id
+            });
+
+            if (fundingError || !escrowId) {
+                console.error('Financement challenge:', fundingError);
+                await loadHypieChallenges().catch(() => {});
+                renderChallenges();
+                showToast('Défi créé en brouillon, mais financement non confirmé. Utilise « Financer » sur sa carte pour réessayer.');
+                return;
+            }
 
             titleInput.value = '';
             descInput.value = '';
             rewardInput.value = '';
             durationInput.value = '';
-
+            await loadHypeeWallet();
+            await loadHypieChallenges();
             renderChallenges();
-            showToast(`Défi lancé : ${reward.toFixed(3)} HYPEE débités et réservés pour la récompense.`);
+            pushNovelty('challenges-view', 'challenge');
+            showToast(`Défi lancé et récompense de ${reward.toFixed(9)} HYPEE réservée.`);
         }
 
-        function acceptChallenge(challengeId) {
+        async function fundChallenge(challengeId) {
+            const challenge = challenges.find(c => c.id === challengeId);
+            if (!challenge || !currentUser || challenge.creatorId !== currentUser.authId) {
+                showToast('Seul l’organisateur peut financer ce défi.');
+                return;
+            }
+            const { data, error } = await sb.rpc('fund_hypie_challenge', { p_challenge_id: challengeId });
+            if (error || !data) {
+                console.error('Financement challenge:', error);
+                showToast('Financement non effectué : ' + (error?.message || 'réponse Supabase invalide'));
+                return;
+            }
+            await loadHypeeWallet();
+            await loadHypieChallenges();
+            renderChallenges();
+            showToast('Récompense financée et réservée. Le défi est maintenant ouvert.');
+        }
+
+        async function acceptChallenge(challengeId) {
             const targetChallenge = challenges.find(c => c.id === challengeId);
-            if (!targetChallenge) return;
-            if (targetChallenge.paidOut) {
-                showToast("La récompense de ce défi a déjà été attribuée.");
+            if (!targetChallenge || !currentUser || !currentUser.authId) return;
+            if (!['open', 'active'].includes(targetChallenge.status)) {
+                showToast('Ce défi n’accepte plus de participants.');
+                return;
+            }
+            if (targetChallenge.creatorId === currentUser.authId) {
+                showToast('L’organisateur ne peut pas participer à son propre défi.');
                 return;
             }
 
-            selectedChallengeForUpload = targetChallenge;
+            let participantId = targetChallenge.participantId;
+            if (!participantId) {
+                const { data, error } = await sb.from('hypie_challenge_participants').insert({
+                    challenge_id: targetChallenge.id,
+                    user_id: currentUser.authId,
+                    status: 'joined'
+                }).select('id, status').single();
 
-            if (!targetChallenge.participants.includes(currentUser.username)) {
-                targetChallenge.participants.push(currentUser.username);
+                if (error) {
+                    // Une inscription déjà existante est relue plutôt que recréée.
+                    const { data: existing, error: readError } = await sb.from('hypie_challenge_participants')
+                        .select('id, status').eq('challenge_id', targetChallenge.id)
+                        .eq('user_id', currentUser.authId).maybeSingle();
+                    if (readError || !existing) {
+                        console.error('Inscription challenge:', error, readError);
+                        showToast('Inscription impossible : ' + (error?.message || 'erreur Supabase'));
+                        return;
+                    }
+                    participantId = existing.id;
+                    targetChallenge.participantStatus = existing.status;
+                } else {
+                    participantId = data.id;
+                    targetChallenge.participantStatus = data.status;
+                }
+                targetChallenge.participantId = participantId;
+                targetChallenge.participants = [currentUser.username];
             }
 
+            selectedChallengeForUpload = {
+                id: targetChallenge.id,
+                title: targetChallenge.title,
+                participantId
+            };
             document.getElementById('active-challenge-title').innerText = targetChallenge.title;
             document.getElementById('active-challenge-indicator').style.display = 'flex';
-
             renderProfileUserPosts();
+            renderChallenges();
             switchView('create-view', navBtnFor('create-view'));
-            showToast(`Défi "${targetChallenge.title}" sélectionné ! Choisis ta vidéo.`);
+            showToast(`Inscription gratuite confirmée ! Choisis une vidéo pour soumettre ta participation.`);
+        }
+
+        async function approveChallengeWinner(submissionId) {
+            if (!currentUser || !currentUser.authId) return;
+            if (!confirm('Confirmer ce gagnant et verser la récompense réservée ? Cette opération est définitive.')) return;
+            const { data: transactionId, error } = await sb.rpc('approve_hypie_challenge_winner', {
+                p_submission_id: submissionId
+            });
+            if (error || !transactionId) {
+                console.error('Validation gagnant challenge:', error);
+                showToast('Validation impossible : ' + (error?.message || 'erreur Supabase'));
+                return;
+            }
+            await loadHypeeWallet();
+            await loadHypieChallenges();
+            renderChallenges();
+            showToast('Gagnant validé : récompense versée et notification envoyée.');
         }
 
         function renderChallenges() {
             const container = document.getElementById('challenges-list');
-            
-            if (challenges.length === 0) {
-                container.innerHTML = `
-                    <p style="text-align:center; color:#666; font-size:12px; padding:20px;">
-                        Aucun défi actif pour le moment.
-                    </p>
-                `;
+            if (!container) return;
+            if (!challenges.length) {
+                container.innerHTML = '<p style="text-align:center;color:#666;font-size:12px;padding:20px;">Aucun défi disponible pour le moment.</p>';
                 return;
             }
 
@@ -3214,33 +3329,60 @@
             challenges.forEach(c => {
                 const card = document.createElement('div');
                 card.className = 'challenge-card';
+                const isOrganizer = !!currentUser && c.creatorId === currentUser.authId;
+                const isJoined = !!c.participantId;
+                const statusLabel = c.status === 'completed' ? '✅ Terminé' :
+                    c.status === 'cancelled' ? 'Annulé' : c.status === 'draft' ? 'Brouillon non financé' :
+                    c.status === 'active' ? 'En cours' : 'Ouvert';
+                const timeLabel = c.daysLeft === null ? statusLabel : `${statusLabel} · ${c.daysLeft} jour${c.daysLeft > 1 ? 's' : ''} restant${c.daysLeft > 1 ? 's' : ''}`;
+
+                let actionHtml = '';
+                if (c.status === 'draft' && isOrganizer) {
+                    actionHtml = `<button class="challenge-btn" type="button" data-fund-challenge="${escapeChallengeText(c.id)}">Financer la récompense</button>`;
+                } else if (['open', 'active'].includes(c.status) && !isOrganizer) {
+                    actionHtml = `<button class="challenge-btn" type="button" data-join-challenge="${escapeChallengeText(c.id)}">${isJoined ? 'Soumettre une vidéo' : 'Participer gratuitement'}</button>`;
+                } else if (c.status === 'completed') {
+                    actionHtml = '<span style="color:#86efac;font-size:12px;">Récompense attribuée</span>';
+                }
+
+                const submissionsHtml = isOrganizer && c.submissions.length
+                    ? `<div style="margin-top:10px;border-top:1px solid #292929;padding-top:10px;">
+                        <strong style="font-size:12px;color:#ddd;">Soumissions à examiner</strong>
+                        ${c.submissions.map(sub => `<div style="display:flex;flex-direction:column;gap:6px;padding:9px 0;border-bottom:1px solid #222;">
+                            <span style="font-size:12px;color:#ccc;">${escapeChallengeText(sub.username)} · ${escapeChallengeText(sub.status)}</span>
+                            <span style="font-size:11px;color:#888;">${escapeChallengeText(sub.proof_text || 'Vidéo soumise')}</span>
+                            ${sub.media_url ? `<a href="${escapeChallengeText(sub.media_url)}" target="_blank" rel="noopener" style="font-size:11px;color:#c4b5fd;">Voir la preuve vidéo</a>` : ''}
+                            ${sub.status === 'pending' && c.status !== 'completed' ? `<button class="challenge-btn" type="button" data-approve-submission="${escapeChallengeText(sub.id)}">Valider comme gagnant · ${Number(c.reward).toFixed(9)} HYPEE</button>` : ''}
+                        </div>`).join('')}
+                    </div>` : '';
+
                 card.innerHTML = `
                     <div class="challenge-card-header">
-                        <div class="challenge-card-title">${c.title}</div>
-                        <div class="challenge-card-reward">🏆 ${c.reward} HYPEE · ${c.paidOut ? 'Attribuée' : 'Réservée'}</div>
+                        <div class="challenge-card-title">${escapeChallengeText(c.title)}</div>
+                        <div class="challenge-card-reward">🏆 ${Number(c.reward).toFixed(9)} HYPEE</div>
                     </div>
-                    <div class="challenge-card-desc">${c.description}</div>
+                    <div class="challenge-card-desc">${escapeChallengeText(c.description)}</div>
                     <div class="challenge-card-footer">
-                        <span>Par ${c.creator}</span>
-                        <span>${c.paidOut ? '✅ Défi terminé' : `⏳ ${c.daysLeft} jour${c.daysLeft > 1 ? 's' : ''}`}</span>
+                        <span>Par ${escapeChallengeText(c.creator)}</span>
+                        <span>${escapeChallengeText(timeLabel)}</span>
                     </div>
                     <div class="challenge-card-action-row">
-                        <div class="challenge-participants-info">
-                            👥 ${c.participants.length}
-                        </div>
-                        <button class="accept-challenge-btn" onclick="acceptChallenge(${c.id})" title="Relever le défi" ${c.paidOut ? 'disabled style="opacity:.35;cursor:not-allowed"' : ''}>
-                            <svg viewBox="0 0 24 24">
-                                <circle cx="12" cy="12" r="10"></circle>
-                                <circle cx="12" cy="12" r="6"></circle>
-                                <circle cx="12" cy="12" r="2"></circle>
-                                <path d="M22 2L15 9"></path>
-                                <path d="M22 2l-6 1"></path>
-                                <path d="M22 2l-1 6"></path>
-                            </svg>
-                        </button>
+                        <div class="challenge-participants-info">${isJoined ? '✓ Inscrit' : (isOrganizer ? 'Organisateur' : 'Participation gratuite')}</div>
                     </div>
+                    ${actionHtml}
+                    ${submissionsHtml}
                 `;
                 container.appendChild(card);
+            });
+
+            container.querySelectorAll('[data-fund-challenge]').forEach(btn => {
+                btn.addEventListener('click', () => fundChallenge(btn.getAttribute('data-fund-challenge')));
+            });
+            container.querySelectorAll('[data-join-challenge]').forEach(btn => {
+                btn.addEventListener('click', () => acceptChallenge(btn.getAttribute('data-join-challenge')));
+            });
+            container.querySelectorAll('[data-approve-submission]').forEach(btn => {
+                btn.addEventListener('click', () => approveChallengeWinner(btn.getAttribute('data-approve-submission')));
             });
         }
 
@@ -3393,11 +3535,24 @@
             }
 
             let challengeTitle = null;
+            let challengeSubmissionError = null;
 
             if (selectedChallengeForUpload) {
                 challengeTitle = selectedChallengeForUpload.title;
-                if (!selectedChallengeForUpload.participants.includes(currentUser.username)) {
-                    selectedChallengeForUpload.participants.push(currentUser.username);
+                try {
+                    const { error: submissionError } = await sb.from('hypie_challenge_submissions').insert({
+                        challenge_id: selectedChallengeForUpload.id,
+                        participant_id: selectedChallengeForUpload.participantId,
+                        user_id: currentUser.authId,
+                        post_id: savedPost.id,
+                        proof_text: desc,
+                        media_url: videoUrl,
+                        status: 'pending'
+                    });
+                    if (submissionError) throw submissionError;
+                } catch (submissionError) {
+                    console.error('Soumission challenge:', submissionError);
+                    challengeSubmissionError = submissionError;
                 }
             }
 
@@ -3415,33 +3570,27 @@
 
             posts.unshift(newPost);
             showToast(`Vidéo prête : ${formatMediaSize(file.size)} → ${formatMediaSize(optimizedFile.size)}`);
-            // Aucun HYPEE n'est créé côté navigateur : la récompense sera branchée
-            // à un traitement serveur sécurisé dans une phase dédiée.
+            // Les récompenses vidéo et challenge sont gérées côté serveur, jamais dans le navigateur.
             renderFeed(posts);
             renderProfileUserPosts();
 
             document.getElementById('video-desc').value = '';
             document.getElementById('video-file-input').value = '';
-            document.getElementById('active-challenge-indicator').style.display = 'none';
 
-            if (selectedChallengeForUpload) {
-                const completedChallenge = challenges.find(c => c.id === selectedChallengeForUpload.id);
-                if (completedChallenge && !completedChallenge.paidOut) {
-                    currentHypeeBalance += completedChallenge.reward;
-                    currentUser.balance = currentHypeeBalance;
-                    completedChallenge.paidOut = true;
-                    completedChallenge.winner = currentUser.username;
-                    completedChallenge.status = 'Terminé';
-                    updateBalanceUI();
-                    renderChallenges();
-                    showToast(`Défi relevé ! ${completedChallenge.reward.toFixed(3)} HYPEE reçus.`);
-                } else {
-                    showToast("La récompense de ce défi a déjà été attribuée.");
-                }
+            if (selectedChallengeForUpload && !challengeSubmissionError) {
                 selectedChallengeForUpload = null;
+                document.getElementById('active-challenge-indicator').style.display = 'none';
+                await loadHypieChallenges().catch(err => console.error('Actualisation après soumission:', err));
+                renderChallenges();
+                showToast('Participation envoyée ! La récompense sera versée uniquement après validation de l’organisateur.');
+            } else if (selectedChallengeForUpload && challengeSubmissionError) {
+                document.getElementById('active-challenge-indicator').style.display = 'flex';
+                showToast('Vidéo publiée, mais la soumission au défi a échoué : ' + (challengeSubmissionError.message || 'erreur Supabase') + '. Le défi reste sélectionné pour réessayer.');
             } else {
-                showToast("Vidéo publiée ! +1 HYPEE");
+                document.getElementById('active-challenge-indicator').style.display = 'none';
+                showToast('Vidéo publiée ! Récompense vidéo synchronisée avec ton portefeuille.');
             }
+            await loadHypeeWallet();
 
             switchView('feed-view', navBtnFor('feed-view'));
         }
@@ -4165,15 +4314,12 @@
         }
 
         /* --- NOUVEAUTÉS PUBLIÉES PAR L'ADMIN --- */
-        async function openNews() {
+        function openNews() {
             if (!currentUser) return;
             document.getElementById('news-admin-form').style.display = currentUser.isAdmin ? 'flex' : 'none';
-            document.getElementById('news-modal').classList.add('open');
-            await loadDbNotifications({ silent: false });
-            renderNews();
             markNoveltySeen(n => true);
-            await markDbNotificationsRead();
             renderNews();
+            document.getElementById('news-modal').classList.add('open');
         }
 
         function closeNews() {
@@ -4213,46 +4359,6 @@
             activityTitle.textContent = 'Activités de ton compte';
             activityTitle.style.cssText = 'font-size:13px;color:#aaa;margin:8px 0;';
             list.appendChild(activityTitle);
-
-            if (dbNotifications.length) {
-                dbNotifications.forEach(n => {
-                    const row = document.createElement('div');
-                    row.className = 'session-card';
-                    row.style.cssText = 'display:flex;align-items:center;gap:10px;';
-                    const avatar = document.createElement('div');
-                    avatar.className = 'avatar';
-                    avatar.style.cssText = 'width:36px;height:36px;min-width:36px;margin:0;font-size:13px;';
-                    const actor = n.actor;
-                    const actorName = actor ? (actor.full_name || actor.username || 'Membre HYPIE') : '';
-                    if (actor && actor.avatar_url) {
-                        avatar.style.backgroundImage = `url("${actor.avatar_url.replace(/\"/g, '')}")`;
-                        avatar.textContent = '';
-                    } else {
-                        avatar.textContent = actorName ? actorName.charAt(0).toUpperCase() : '🔔';
-                    }
-                    const content = document.createElement('div');
-                    content.style.cssText = 'display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;';
-                    const title = document.createElement('strong');
-                    title.textContent = n.title || 'Notification HYPIE';
-                    const message = document.createElement('small');
-                    message.style.cssText = 'color:#ddd;line-height:1.4;';
-                    message.textContent = n.message || '';
-                    const meta = document.createElement('small');
-                    meta.style.color = '#888';
-                    const dateText = n.created_at ? new Date(n.created_at).toLocaleString('fr-FR') : '';
-                    meta.textContent = (actorName ? actorName + ' · ' : '') + dateText;
-                    content.append(title, message, meta);
-                    row.append(avatar, content);
-                    if (!n.is_read) {
-                        const badge = document.createElement('span');
-                        badge.className = 'admin-chip pending';
-                        badge.textContent = 'Nouveau';
-                        row.appendChild(badge);
-                    }
-                    list.appendChild(row);
-                });
-            }
-
             const incoming = novelties.filter(n => currentUser && n.by !== currentUser.username && (!n.to || n.to === currentUser.username))
                 .sort((a,b) => b.id-a.id);
             const labels = {follower:'Nouvel abonné',order:'Nouvelle commande à traiter',transfer:'Transfert HYPEE reçu',balance:'Mouvement de solde',product:'Nouveau produit en boutique',challenge:'Nouveau défi publié',news:'Nouvelle annonce HYPIE',gamification:'Nouvelle activité Gamification',gamification_edit:'Un participant a envoyé son édit', 'order-update':'Mise à jour de commande',skate:'Nouvelle session de skate'};
