@@ -2173,6 +2173,7 @@
             const profileIds = new Set(creatorIds);
 
             let ownParticipants = [];
+            let ownSubmissions = [];
             if (challengeIds.length) {
                 const { data, error: participantError } = await sb.from('hypie_challenge_participants')
                     .select('id, challenge_id, status')
@@ -2180,6 +2181,14 @@
                     .in('challenge_id', challengeIds);
                 if (participantError) throw participantError;
                 ownParticipants = data || [];
+
+                const { data: ownSubmissionRows, error: ownSubmissionError } = await sb.from('hypie_challenge_submissions')
+                    .select('id, challenge_id, status')
+                    .eq('user_id', currentUser.authId)
+                    .in('challenge_id', challengeIds)
+                    .order('submitted_at', { ascending: false });
+                if (ownSubmissionError) throw ownSubmissionError;
+                ownSubmissions = ownSubmissionRows || [];
             }
 
             const ownChallengeIds = challengeRows.filter(c => c.creator_id === currentUser.authId).map(c => c.id);
@@ -2194,6 +2203,18 @@
                 organizerSubmissions.forEach(row => profileIds.add(row.user_id));
             }
 
+            // File administrative : uniquement les soumissions proposées, visibles grâce à la policy RLS admin.
+            let adminProposedSubmissions = [];
+            if (currentUser.isAdmin) {
+                const { data, error: adminQueueError } = await sb.from('hypie_challenge_submissions')
+                    .select('id, challenge_id, participant_id, user_id, post_id, proof_text, media_url, status, submitted_at')
+                    .eq('status', 'proposed')
+                    .order('submitted_at', { ascending: true });
+                if (adminQueueError) throw adminQueueError;
+                adminProposedSubmissions = data || [];
+                adminProposedSubmissions.forEach(row => profileIds.add(row.user_id));
+            }
+
             let profileMap = {};
             if (profileIds.size) {
                 const { data: profiles, error: profileError } = await sb.from('profiles')
@@ -2204,15 +2225,27 @@
 
             const participantMap = {};
             ownParticipants.forEach(row => { participantMap[row.challenge_id] = row; });
+            const ownSubmissionMap = {};
+            ownSubmissions.forEach(row => {
+                if (!ownSubmissionMap[row.challenge_id]) ownSubmissionMap[row.challenge_id] = row;
+            });
             const submissionsMap = {};
             organizerSubmissions.forEach(row => {
                 (submissionsMap[row.challenge_id] ||= []).push({
                     ...row, username: profileMap[row.user_id] || 'membre'
                 });
             });
+            adminProposedSubmissions = adminProposedSubmissions.map(row => ({
+                ...row,
+                username: profileMap[row.user_id] || 'membre',
+                challengeTitle: challengeRows.find(c => c.id === row.challenge_id)?.title || 'Défi',
+                organizer: profileMap[challengeRows.find(c => c.id === row.challenge_id)?.creator_id] || 'organisateur',
+                reward: Number(challengeRows.find(c => c.id === row.challenge_id)?.reward_amount) || 0
+            }));
 
             challenges = challengeRows.map(row => {
                 const ownParticipation = participantMap[row.id] || null;
+                const ownSubmission = ownSubmissionMap[row.id] || null;
                 const endsAt = row.ends_at ? new Date(row.ends_at) : null;
                 const daysLeft = endsAt ? Math.max(0, Math.ceil((endsAt.getTime() - Date.now()) / 86400000)) : null;
                 return {
@@ -2229,9 +2262,11 @@
                     participants: ownParticipation ? [currentUser.username] : [],
                     participantId: ownParticipation?.id || null,
                     participantStatus: ownParticipation?.status || null,
+                    ownSubmissionStatus: ownSubmission?.status || null,
                     submissions: submissionsMap[row.id] || []
                 };
             });
+            window.hypieAdminProposedSubmissions = adminProposedSubmissions;
             return challenges;
         }
 
@@ -3258,6 +3293,10 @@
                 showToast('L’organisateur ne peut pas participer à son propre défi.');
                 return;
             }
+            if (targetChallenge.ownSubmissionStatus === 'pending' || targetChallenge.ownSubmissionStatus === 'approved') {
+                showToast(targetChallenge.ownSubmissionStatus === 'pending' ? 'Ta vidéo est déjà envoyée et attend la validation de l’organisateur.' : 'Ta participation a déjà été validée.');
+                return;
+            }
 
             let participantId = targetChallenge.participantId;
             if (!participantId) {
@@ -3300,32 +3339,81 @@
             showToast(`Inscription gratuite confirmée ! Choisis une vidéo pour soumettre ta participation.`);
         }
 
-        async function approveChallengeWinner(submissionId) {
-            if (!currentUser || !currentUser.authId) return;
+        async function cancelChallengeParticipation(challengeId) {
+            if (!currentUser || !currentUser.authId) {
+                showToast('Connecte-toi pour annuler ta participation.');
+                return;
+            }
+            const challenge = challenges.find(c => c.id === challengeId);
+            if (!challenge || !challenge.participantId) return;
+            if (!confirm(`Annuler ta participation au défi « ${challenge.title} » ?`)) return;
+
+            const { data, error } = await sb.rpc('leave_hypie_challenge', {
+                p_challenge_id: challengeId
+            });
+            if (error || data !== true) {
+                console.error('Annulation participation challenge:', error || data);
+                showToast('Annulation impossible : ' + (error?.message || 'participation déjà soumise ou défi fermé.'));
+                return;
+            }
+
+            if (selectedChallengeForUpload && selectedChallengeForUpload.id === challengeId) {
+                clearActiveChallengeSelection();
+            }
+            await loadHypieChallenges();
+            renderChallenges();
+            renderProfileUserPosts();
+            showToast('Participation annulée. Tu peux rejoindre de nouveau ce défi tant qu’il est ouvert.');
+        }
+
+        function clearActiveChallengeSelection() {
+            selectedChallengeForUpload = null;
+            const indicator = document.getElementById('active-challenge-indicator');
+            const title = document.getElementById('active-challenge-title');
+            if (title) title.textContent = '';
+            if (indicator) indicator.style.display = 'none';
+        }
+
+        async function proposeChallengeWinner(submissionId) {
+            if (!currentUser || !currentUser.authId || currentUser.isAdmin) return;
+            if (!confirm('Proposer cette personne comme gagnante ? Aucun HYPEE ne sera versé avant la confirmation administrative.')) return;
+            const { data, error } = await sb.rpc('propose_hypie_challenge_winner', {
+                p_submission_id: submissionId
+            });
+            if (error || data !== true) {
+                console.error('Proposition gagnant challenge:', error || data);
+                showToast('Proposition impossible : ' + (error?.message || 'erreur Supabase'));
+                return;
+            }
+            await loadHypieChallenges();
+            renderChallenges();
+            showToast('Proposition envoyée à l’administration. La récompense reste réservée.');
+        }
+
+        async function confirmChallengeWinner(submissionId) {
+            if (!currentUser || !currentUser.authId || !currentUser.isAdmin) return;
             if (!confirm('Confirmer ce gagnant et verser la récompense réservée ? Cette opération est définitive.')) return;
-            const { data: transactionId, error } = await sb.rpc('approve_hypie_challenge_winner', {
+            const { data: transactionId, error } = await sb.rpc('confirm_hypie_challenge_winner', {
                 p_submission_id: submissionId
             });
             if (error || !transactionId) {
-                console.error('Validation gagnant challenge:', error);
-                showToast('Validation impossible : ' + (error?.message || 'erreur Supabase'));
+                console.error('Confirmation administrative gagnant challenge:', error || transactionId);
+                showToast('Confirmation impossible : ' + (error?.message || 'erreur Supabase'));
                 return;
             }
             await loadHypeeWallet();
             await loadHypieChallenges();
             renderChallenges();
-            showToast('Gagnant validé : récompense versée et notification envoyée.');
+            showToast('Gagnant confirmé : récompense versée et notification envoyée.');
         }
 
         function renderChallenges() {
             const container = document.getElementById('challenges-list');
             if (!container) return;
+            container.innerHTML = '';
             if (!challenges.length) {
                 container.innerHTML = '<p style="text-align:center;color:#666;font-size:12px;padding:20px;">Aucun défi disponible pour le moment.</p>';
-                return;
             }
-
-            container.innerHTML = '';
             challenges.forEach(c => {
                 const card = document.createElement('div');
                 card.className = 'challenge-card';
@@ -3340,7 +3428,18 @@
                 if (c.status === 'draft' && isOrganizer) {
                     actionHtml = `<button class="challenge-btn" type="button" data-fund-challenge="${escapeChallengeText(c.id)}">Financer la récompense</button>`;
                 } else if (['open', 'active'].includes(c.status) && !isOrganizer) {
-                    actionHtml = `<button class="challenge-btn" type="button" data-join-challenge="${escapeChallengeText(c.id)}">${isJoined ? 'Soumettre une vidéo' : 'Participer gratuitement'}</button>`;
+                    if (!isJoined) {
+                        actionHtml = `<button class="challenge-btn" type="button" data-join-challenge="${escapeChallengeText(c.id)}">Participer gratuitement</button>`;
+                    } else if (c.ownSubmissionStatus === 'pending') {
+                        actionHtml = '<span style="display:block;color:#facc15;font-size:12px;margin-top:8px;">Vidéo envoyée · en attente d’examen par l’organisateur</span>';
+                    } else if (c.ownSubmissionStatus === 'proposed') {
+                        actionHtml = '<span style="display:block;color:#c4b5fd;font-size:12px;margin-top:8px;">Proposition envoyée · en attente de validation administrative</span>';
+                    } else if (c.ownSubmissionStatus === 'approved') {
+                        actionHtml = '<span style="display:block;color:#86efac;font-size:12px;margin-top:8px;">Participation validée</span>';
+                    } else {
+                        actionHtml = `<button class="challenge-btn" type="button" data-join-challenge="${escapeChallengeText(c.id)}">${c.ownSubmissionStatus === 'rejected' ? 'Soumettre une nouvelle vidéo' : 'Soumettre une vidéo'}</button>
+                            <button class="challenge-btn" type="button" style="background:#333;color:#ddd;margin-top:6px;" data-cancel-challenge="${escapeChallengeText(c.id)}">Annuler ma participation</button>`;
+                    }
                 } else if (c.status === 'completed') {
                     actionHtml = '<span style="color:#86efac;font-size:12px;">Récompense attribuée</span>';
                 }
@@ -3352,7 +3451,8 @@
                             <span style="font-size:12px;color:#ccc;">${escapeChallengeText(sub.username)} · ${escapeChallengeText(sub.status)}</span>
                             <span style="font-size:11px;color:#888;">${escapeChallengeText(sub.proof_text || 'Vidéo soumise')}</span>
                             ${sub.media_url ? `<a href="${escapeChallengeText(sub.media_url)}" target="_blank" rel="noopener" style="font-size:11px;color:#c4b5fd;">Voir la preuve vidéo</a>` : ''}
-                            ${sub.status === 'pending' && c.status !== 'completed' ? `<button class="challenge-btn" type="button" data-approve-submission="${escapeChallengeText(sub.id)}">Valider comme gagnant · ${Number(c.reward).toFixed(9)} HYPEE</button>` : ''}
+                            ${sub.status === 'pending' && c.status !== 'completed' && !currentUser.isAdmin ? `<button class="challenge-btn" type="button" data-propose-submission="${escapeChallengeText(sub.id)}">Proposer comme gagnant · ${Number(c.reward).toFixed(9)} HYPEE</button>` : ''}
+                            ${sub.status === 'proposed' ? '<span style="font-size:11px;color:#c4b5fd;">Proposition transmise à l’administration</span>' : ''}
                         </div>`).join('')}
                     </div>` : '';
 
@@ -3375,14 +3475,36 @@
                 container.appendChild(card);
             });
 
+            // File de validation réservée aux administrateurs HYPIE.
+            const adminQueue = currentUser?.isAdmin ? (window.hypieAdminProposedSubmissions || []) : [];
+            if (currentUser?.isAdmin) {
+                const queue = document.createElement('section');
+                queue.style.cssText = 'margin-top:18px;padding:14px;border:1px solid #5b4b86;border-radius:12px;background:#171322;';
+                queue.innerHTML = `<h3 style="font-size:14px;color:#e9ddff;margin:0 0 10px;">Validation administrative · ${adminQueue.length}</h3>` +
+                    (adminQueue.length ? adminQueue.map(sub => `<div style="display:flex;flex-direction:column;gap:6px;padding:10px 0;border-top:1px solid #342b45;">
+                        <strong style="font-size:12px;color:#fff;">${escapeChallengeText(sub.challengeTitle)}</strong>
+                        <span style="font-size:12px;color:#ccc;">${escapeChallengeText(sub.username)} · proposé par ${escapeChallengeText(sub.organizer)}</span>
+                        <span style="font-size:11px;color:#aaa;">${escapeChallengeText(sub.proof_text || 'Vidéo soumise')}</span>
+                        ${sub.media_url ? `<a href="${escapeChallengeText(sub.media_url)}" target="_blank" rel="noopener" style="font-size:11px;color:#c4b5fd;">Voir la preuve vidéo</a>` : ''}
+                        <button class="challenge-btn" type="button" data-confirm-submission="${escapeChallengeText(sub.id)}">Confirmer et verser ${Number(sub.reward).toFixed(9)} HYPEE</button>
+                    </div>`).join('') : '<p style="font-size:12px;color:#999;">Aucune proposition en attente.</p>');
+                container.appendChild(queue);
+            }
+
             container.querySelectorAll('[data-fund-challenge]').forEach(btn => {
                 btn.addEventListener('click', () => fundChallenge(btn.getAttribute('data-fund-challenge')));
             });
             container.querySelectorAll('[data-join-challenge]').forEach(btn => {
                 btn.addEventListener('click', () => acceptChallenge(btn.getAttribute('data-join-challenge')));
             });
-            container.querySelectorAll('[data-approve-submission]').forEach(btn => {
-                btn.addEventListener('click', () => approveChallengeWinner(btn.getAttribute('data-approve-submission')));
+            container.querySelectorAll('[data-cancel-challenge]').forEach(btn => {
+                btn.addEventListener('click', () => cancelChallengeParticipation(btn.getAttribute('data-cancel-challenge')));
+            });
+            container.querySelectorAll('[data-propose-submission]').forEach(btn => {
+                btn.addEventListener('click', () => proposeChallengeWinner(btn.getAttribute('data-propose-submission')));
+            });
+            container.querySelectorAll('[data-confirm-submission]').forEach(btn => {
+                btn.addEventListener('click', () => confirmChallengeWinner(btn.getAttribute('data-confirm-submission')));
             });
         }
 
@@ -3578,17 +3700,16 @@
             document.getElementById('video-file-input').value = '';
 
             if (selectedChallengeForUpload && !challengeSubmissionError) {
-                selectedChallengeForUpload = null;
-                document.getElementById('active-challenge-indicator').style.display = 'none';
+                clearActiveChallengeSelection();
                 await loadHypieChallenges().catch(err => console.error('Actualisation après soumission:', err));
                 renderChallenges();
-                showToast('Participation envoyée ! La récompense sera versée uniquement après validation de l’organisateur.');
+                showToast('Participation envoyée ! Le +1 HYPEE est la récompense de publication ; la prime du défi reste réservée jusqu’à validation de l’organisateur.');
             } else if (selectedChallengeForUpload && challengeSubmissionError) {
                 document.getElementById('active-challenge-indicator').style.display = 'flex';
                 showToast('Vidéo publiée, mais la soumission au défi a échoué : ' + (challengeSubmissionError.message || 'erreur Supabase') + '. Le défi reste sélectionné pour réessayer.');
             } else {
-                document.getElementById('active-challenge-indicator').style.display = 'none';
-                showToast('Vidéo publiée ! Récompense vidéo synchronisée avec ton portefeuille.');
+                clearActiveChallengeSelection();
+                showToast('Vidéo publiée ! Le +1 HYPEE correspond à la récompense de publication vidéo.');
             }
             await loadHypeeWallet();
 
