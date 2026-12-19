@@ -2866,7 +2866,10 @@
                 challenge_credit: 'Récompense de défi',
                 admin_credit: 'Crédit administrateur',
                 admin_debit: 'Débit administrateur',
-                refund_credit: 'Remboursement'
+                refund_credit: 'Remboursement',
+                challenge_fund_debit: 'Financement de défi',
+                challenge_reward_credit: 'Récompense de défi',
+                challenge_refund_credit: 'Remboursement de défi'
             };
             return labels[type] || String(type || 'Opération').replaceAll('_', ' ');
         }
@@ -2880,11 +2883,13 @@
             loading.textContent = 'Chargement de l’historique…';
             list.appendChild(loading);
 
-            // La vue wallet_history applique auth.uid() côté Supabase :
-            // chaque membre ne reçoit que ses propres opérations terminées.
+            // Lecture directe du journal financier : filtre explicite sur le membre connecté.
+            // La politique RLS transactions_select_own reste la protection côté serveur.
             const { data, error } = await sb
-                .from('wallet_history')
-                .select('id, amount, transaction_type, label, direction, status, description, created_at, reference')
+                .from('transactions')
+                .select('id, user_id, amount, transaction_type, status, description, created_at, reference')
+                .eq('user_id', currentUser.authId)
+                .eq('status', 'completed')
                 .order('created_at', { ascending: false })
                 .limit(30);
 
@@ -2906,14 +2911,14 @@
             }
 
             data.forEach(tx => {
-                const isCredit = tx.direction === 'in' || String(tx.transaction_type || '').endsWith('_credit');
+                const isCredit = String(tx.transaction_type || '').endsWith('_credit');
                 const row = document.createElement('div');
                 row.style.cssText = 'display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:9px;background:#151515;border:1px solid #292929;border-radius:9px;';
                 const left = document.createElement('div');
                 left.style.cssText = 'min-width:0;display:flex;flex-direction:column;gap:3px;';
                 const title = document.createElement('strong');
                 title.style.cssText = 'font-size:12px;color:#eee;';
-                title.textContent = tx.label || formatHypeeTransactionType(tx.transaction_type);
+                title.textContent = formatHypeeTransactionType(tx.transaction_type);
                 const detail = document.createElement('small');
                 detail.style.cssText = 'font-size:10px;color:#888;line-height:1.35;overflow-wrap:anywhere;';
                 const date = tx.created_at ? new Date(tx.created_at).toLocaleString('fr-FR') : '';
@@ -2921,7 +2926,7 @@
                 left.append(title, detail);
                 const amount = document.createElement('strong');
                 amount.style.cssText = 'font-size:12px;white-space:nowrap;color:' + (isCredit ? '#a3e635' : '#ff8a8a') + ';';
-                const isDebit = tx.direction === 'out' || String(tx.transaction_type || '').endsWith('_debit');
+                const isDebit = String(tx.transaction_type || '').endsWith('_debit');
                 amount.textContent = (isCredit ? '+' : (isDebit ? '−' : '')) + Number(tx.amount || 0).toFixed(9) + ' H';
                 row.append(left, amount);
                 list.appendChild(row);
@@ -4434,6 +4439,65 @@
             }
         }
 
+        /* --- NOTIFICATIONS SUPABASE DU COMPTE --- */
+        async function loadSupabaseNotifications() {
+            const list = document.getElementById('news-list');
+            if (!list || !currentUser || !currentUser.authId) return;
+
+            const section = document.createElement('section');
+            section.id = 'supabase-notifications-section';
+            section.style.cssText = 'display:flex;flex-direction:column;gap:8px;margin:8px 0 16px;';
+            const heading = document.createElement('h4');
+            heading.textContent = 'Notifications du compte';
+            heading.style.cssText = 'font-size:13px;color:#aaa;margin:8px 0;';
+            section.appendChild(heading);
+            const loading = document.createElement('small');
+            loading.style.color = '#888';
+            loading.textContent = 'Chargement des notifications…';
+            section.appendChild(loading);
+            list.prepend(section);
+
+            const { data, error } = await sb
+                .from('notifications')
+                .select('id, type, title, message, created_at, is_read')
+                .eq('user_id', currentUser.authId)
+                .order('created_at', { ascending: false })
+                .limit(30);
+
+            section.replaceChildren(heading);
+            if (error) {
+                console.error('Notifications Supabase:', error);
+                const err = document.createElement('small');
+                err.style.color = '#ff8a8a';
+                err.textContent = 'Impossible de charger les notifications. Vérifie la session et les droits RLS.';
+                section.appendChild(err);
+                return;
+            }
+            if (!data || data.length === 0) {
+                const empty = document.createElement('small');
+                empty.style.color = '#888';
+                empty.textContent = 'Aucune notification enregistrée.';
+                section.appendChild(empty);
+                return;
+            }
+
+            data.forEach(notification => {
+                const card = document.createElement('div');
+                card.className = 'session-card';
+                card.style.cssText = 'display:flex;flex-direction:column;gap:4px;';
+                const title = document.createElement('strong');
+                title.textContent = notification.title || notification.type || 'Notification';
+                const message = document.createElement('small');
+                message.style.cssText = 'color:#ddd;line-height:1.4;';
+                message.textContent = notification.message || '';
+                const meta = document.createElement('small');
+                meta.style.color = '#888';
+                meta.textContent = [notification.created_at ? new Date(notification.created_at).toLocaleString('fr-FR') : '', notification.is_read ? 'Lue' : 'Non lue'].filter(Boolean).join(' · ');
+                card.append(title, message, meta);
+                section.appendChild(card);
+            });
+        }
+
         /* --- NOUVEAUTÉS PUBLIÉES PAR L'ADMIN --- */
         function openNews() {
             if (!currentUser) return;
@@ -4441,6 +4505,7 @@
             markNoveltySeen(n => true);
             renderNews();
             document.getElementById('news-modal').classList.add('open');
+            loadSupabaseNotifications();
         }
 
         function closeNews() {
