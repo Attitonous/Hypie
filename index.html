@@ -645,6 +645,15 @@
             border-radius: 8px;
             margin-bottom: 8px;
         }
+        .shop-product-description { color:#aaa; font-size:11px; line-height:1.4; margin:6px 0 10px; }
+        .shop-product-stock { color:#888; font-size:10px; margin-bottom:8px; }
+        .shop-cart { background:#101010; border:1px solid #292929; border-radius:14px; padding:14px; }
+        .shop-cart h4 { font-size:14px; margin-bottom:10px; }
+        .shop-cart-row { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:9px 0; border-bottom:1px solid #242424; font-size:11px; }
+        .shop-cart-controls { display:flex; align-items:center; gap:7px; white-space:nowrap; }
+        .shop-cart-controls button { border:1px solid #444; background:#222; color:#fff; border-radius:7px; min-width:27px; height:27px; }
+        .shop-cart-total { display:flex; justify-content:space-between; font-weight:bold; color:#facc15; padding-top:12px; font-size:13px; }
+        .shop-cart-note { color:#999; font-size:10px; line-height:1.45; margin-top:9px; }
 
         /* --- CREATE VIEW --- */
         .create-container {
@@ -1585,6 +1594,13 @@
       <button id="shop-add-btn" onclick="openAddProductModal()" style="display: none; background: linear-gradient(45deg, #a855f7, #fe2c55); color: white; border: none; padding: 8px 12px; border-radius: 8px; font-weight: bold; font-size: 12px; cursor: pointer;">+ Ajouter</button>
      </div>
      <div class="shop-grid" id="product-grid"></div>
+     <section class="shop-cart" id="shop-cart-section">
+      <h4>🛒 Mon panier <span id="shop-cart-count" style="color:#999;font-weight:normal;font-size:11px;"></span></h4>
+      <div id="shop-cart-list"><p style="color:#777;font-size:11px;">Ton panier est vide.</p></div>
+      <div class="shop-cart-total"><span>Total indicatif</span><span id="shop-cart-total">0.000000000 HYPEE</span></div>
+      <p class="shop-cart-note" id="shop-cart-note">Ton panier est enregistré dans ton compte. Le paiement HYPEE sera activé après installation et vérification du moteur sécurisé.</p>
+      <button id="shop-checkout-btn" type="button" disabled style="width:100%;margin-top:12px;padding:11px;border:0;border-radius:9px;background:#333;color:#888;font-weight:bold;">Paiement bientôt disponible</button>
+     </section>
      <div class="history-section" id="history-section">
       <div class="history-title">🛍️ Historique d'achats</div>
       <div class="history-list" id="purchase-history-list">
@@ -1721,8 +1737,12 @@
      <h3>Ajouter un Produit</h3>
      <button style="background:none; border:none; color:#fff; cursor:pointer;" onclick="closeAddProductModal()">✕</button>
     </div>
-    <div style="display: flex; flex-direction: column; gap: 10px;">
-     <input type="text" id="new-name" class="auth-input" placeholder="Nom du produit (Ex: Badge Fan)"> <input type="number" id="new-price" class="auth-input" placeholder="Prix en HYPEE (Ex: 150)"> <input type="text" id="new-icon" class="auth-input" placeholder="Émoji / Icône (ex: 🎁 - Facultatif si image)">
+    <div style="display: flex; flex-direction: column; gap: 10px; padding:0 14px 14px;">
+     <input type="text" id="new-name" class="auth-input" maxlength="120" placeholder="Nom du produit">
+     <textarea id="new-description" class="auth-input" rows="3" maxlength="1000" placeholder="Description du produit" style="resize:vertical;"></textarea>
+     <input type="text" id="new-category" class="auth-input" maxlength="80" placeholder="Catégorie (facultatif)">
+     <input type="number" id="new-price" class="auth-input" min="0.000000001" step="0.000000001" placeholder="Prix en HYPEE">
+     <input type="number" id="new-stock" class="auth-input" min="0" step="1" value="1" placeholder="Stock disponible">
      <button style="background: #222; color: #ccc; border: 1px dashed #444; padding: 10px; border-radius: 8px; cursor: pointer; text-align: center; font-size: 12px;" onclick="triggerProductImageUpload()">📷 Ajouter une image du produit</button>
      <input type="file" id="new-product-img-file" accept="image/*" style="display: none;" onchange="previewProductImage(event)">
      <div id="product-img-preview" style="font-size:11px; color:#10ac84; text-align:center; display:none;">Image sélectionnée ✓</div>
@@ -1919,9 +1939,11 @@
         let novelties = [];        // nouveautés globales : { id, tab, kind, by, to, ref }
         let noveltySeq = 0;
         let announcements = [];    // nouveautés publiées par l'admin
-        let products = [];         // boutique : seul l'admin publie { id, name, price, icon, imgUrl }
+        let products = [];         // catalogue Supabase
+        let cartItems = [];        // panier persistant Supabase
+        let shopLoading = false;
         let productSeq = 0;
-        let orders = [];           // commandes reçues par l'admin { id, productId, name, price, buyer, ts, status }
+        let orders = [];           // historique local historique, remplacé par les commandes Supabase après le moteur de paiement
         let orderSeq = 0;
         let adminLog = [];         // opérations de solde { ts, target, delta, note }
         let adminTab = 'balances';
@@ -1952,6 +1974,7 @@
         let purchaseHistory = [];
         let selectedChallengeForUpload = null;
         let newProductImgUrl = null;
+        let newProductImageFile = null;
         let skateSessions = [];
         const HYPEE_LIKE_COST = 0.0001;
 
@@ -2426,6 +2449,10 @@
             renderChallenges();
             renderPurchaseHistory();
             applyRoleUI();
+            loadShopData().catch(err => {
+                console.error('Chargement boutique HYPIE:', err);
+                showToast('Impossible de charger la boutique pour le moment.');
+            });
             refreshNoveltyDots();
         }
 
@@ -2435,6 +2462,7 @@
             if (addBtn) addBtn.style.display = isAdmin ? '' : 'none';
             if (!currentUser) closeAdminPanel();
             renderProducts();
+            renderCart();
             renderPurchaseHistory();
         }
 
@@ -2445,6 +2473,10 @@
             try { await sb.auth.signOut(); } catch (e) { console.error(e); }
             currentUser = null;
             displayedUser = null;
+            products = [];
+            cartItems = [];
+            renderProducts();
+            renderCart();
             pauseAllFeedVideos();
             document.getElementById('auth-screen').style.display = 'flex';
             activeChatUser = null;
@@ -3050,16 +3082,64 @@
             return true;
         }
 
-        /* --- LOGIQUE BOUTIQUE & COMMANDES --- */
+        /* --- BOUTIQUE HYPIE : CATALOGUE SUPABASE + PANIER PERSISTANT --- */
+        async function loadShopData() {
+            if (!currentUser || !currentUser.authId || shopLoading) return;
+            shopLoading = true;
+            try {
+                // La RLS renvoie tous les produits à l'admin et uniquement les produits actifs aux membres.
+                const { data: productRows, error: productError } = await sb
+                    .from('products')
+                    .select('id,name,description,price,stock,category,image_url,is_active,created_at,updated_at')
+                    .order('created_at', { ascending: false });
+                if (productError) throw productError;
+                products = (productRows || []).map(row => ({
+                    id: row.id,
+                    name: row.name,
+                    description: row.description || '',
+                    price: Number(row.price),
+                    stock: Number(row.stock || 0),
+                    category: row.category || '',
+                    imgUrl: row.image_url || null,
+                    isActive: row.is_active === true,
+                    icon: '📦',
+                    createdAt: row.created_at
+                }));
+
+                if (currentUser.isAdmin) {
+                    cartItems = [];
+                } else {
+                    const { data: cartRows, error: cartError } = await sb
+                        .from('cart_items')
+                        .select('id,user_id,product_id,quantity,created_at,updated_at')
+                        .eq('user_id', currentUser.authId)
+                        .order('created_at', { ascending: true });
+                    if (cartError) throw cartError;
+                    cartItems = (cartRows || []).map(row => ({
+                        id: row.id,
+                        userId: row.user_id,
+                        productId: row.product_id,
+                        quantity: Number(row.quantity)
+                    }));
+                }
+                renderProducts();
+                renderCart();
+            } finally {
+                shopLoading = false;
+            }
+        }
+
         function renderProducts() {
             const grid = document.getElementById('product-grid');
             if (!grid) return;
             grid.innerHTML = '';
             const isAdmin = !!(currentUser && currentUser.isAdmin);
+            const cartSection = document.getElementById('shop-cart-section');
+            if (cartSection) cartSection.style.display = isAdmin ? 'none' : '';
 
             if (products.length === 0) {
                 const empty = document.createElement('p');
-                empty.style.cssText = 'grid-column:1/-1; text-align:center; color:#666; font-size:12px; padding:20px;';
+                empty.style.cssText = 'grid-column:1/-1;text-align:center;color:#666;font-size:12px;padding:20px;';
                 empty.textContent = 'La boutique est vide pour le moment.';
                 grid.appendChild(empty);
                 return;
@@ -3068,73 +3148,186 @@
             products.forEach(prod => {
                 const card = document.createElement('div');
                 card.className = 'shop-product-card';
+                if (isAdmin && !prod.isActive) card.style.opacity = '0.62';
 
                 const top = document.createElement('div');
                 if (prod.imgUrl) {
                     const img = document.createElement('img');
                     img.src = prod.imgUrl;
+                    img.alt = prod.name;
+                    img.loading = 'lazy';
                     img.className = 'product-img';
                     top.appendChild(img);
                 } else {
                     const icon = document.createElement('div');
-                    icon.style.cssText = 'font-size: 32px; margin-bottom: 6px;';
-                    icon.textContent = prod.icon;
+                    icon.style.cssText = 'font-size:32px;margin-bottom:6px;';
+                    icon.textContent = prod.icon || '📦';
                     top.appendChild(icon);
                 }
                 const name = document.createElement('h4');
-                name.style.cssText = 'font-size: 13px; margin-bottom: 4px;';
+                name.style.cssText = 'font-size:13px;margin-bottom:4px;';
                 name.textContent = prod.name;
                 const sub = document.createElement('p');
-                sub.style.cssText = 'color: #666; font-size: 0.75em; margin-bottom: 10px;';
-                sub.textContent = 'Boutique officielle';
+                sub.style.cssText = 'color:#888;font-size:10px;margin-bottom:5px;';
+                sub.textContent = prod.category || 'Boutique HYPIE';
                 top.append(name, sub);
+                if (prod.description) {
+                    const desc = document.createElement('p');
+                    desc.className = 'shop-product-description';
+                    desc.textContent = prod.description;
+                    top.appendChild(desc);
+                }
 
                 const bottom = document.createElement('div');
                 const price = document.createElement('div');
-                price.style.cssText = 'font-weight: bold; font-size: 1em; color: #facc15; margin-bottom: 8px;';
-                price.textContent = prod.price + ' HYPEE';
-                const btn = document.createElement('button');
-                btn.style.cssText = 'width: 100%; color: white; border: none; padding: 8px; border-radius: 6px; font-weight: bold; font-size: 12px; cursor: pointer;';
-                if (isAdmin) {
-                    btn.textContent = 'Retirer';
-                    btn.style.background = '#8a1f36';
-                    btn.onclick = () => removeProduct(prod.id);
-                } else {
-                    btn.textContent = 'Acheter';
-                    btn.style.background = '#10ac84';
-                    btn.onclick = () => buyProduct(prod.id);
-                }
-                bottom.append(price, btn);
+                price.style.cssText = 'font-weight:bold;font-size:1em;color:#facc15;margin-bottom:6px;';
+                price.textContent = Number(prod.price).toFixed(9).replace(/0+$/, '').replace(/\.$/, '') + ' HYPEE';
+                const stock = document.createElement('div');
+                stock.className = 'shop-product-stock';
+                stock.textContent = prod.isActive ? (prod.stock > 0 ? `Stock : ${prod.stock}` : 'Rupture de stock') : 'Produit masqué';
+                bottom.append(price, stock);
 
+                const btn = document.createElement('button');
+                btn.style.cssText = 'width:100%;color:white;border:none;padding:8px;border-radius:6px;font-weight:bold;font-size:12px;cursor:pointer;';
+                if (isAdmin) {
+                    btn.textContent = prod.isActive ? 'Dépublier' : 'Publier';
+                    btn.style.background = prod.isActive ? '#8a1f36' : '#10ac84';
+                    btn.onclick = () => setProductActive(prod.id, !prod.isActive);
+                } else {
+                    btn.textContent = prod.stock > 0 ? 'Ajouter au panier' : 'Indisponible';
+                    btn.style.background = '#10ac84';
+                    btn.disabled = prod.stock <= 0;
+                    if (btn.disabled) btn.style.opacity = '0.45';
+                    btn.onclick = () => addToCart(prod.id);
+                }
+                bottom.appendChild(btn);
                 card.append(top, bottom);
                 grid.appendChild(card);
             });
         }
 
-        function buyProduct(productId) {
-            if (!currentUser) return;
-            if (currentUser.isAdmin) { showToast("L'admin gère la boutique, il n'y achète pas."); return; }
-            const prod = products.find(p => p.id === productId);
-            if (!prod) { showToast("Ce produit n'est plus disponible."); return; }
-
-            if (!adjustBalance(currentUser.username, -prod.price)) {
-                showToast("Solde insuffisant en HYPEE !");
+        function renderCart() {
+            const section = document.getElementById('shop-cart-section');
+            const list = document.getElementById('shop-cart-list');
+            const count = document.getElementById('shop-cart-count');
+            const totalEl = document.getElementById('shop-cart-total');
+            if (!section || !list || !totalEl) return;
+            if (!currentUser || currentUser.isAdmin) {
+                section.style.display = 'none';
                 return;
             }
+            section.style.display = '';
+            list.innerHTML = '';
+            const totalCount = cartItems.reduce((sum, item) => sum + item.quantity, 0);
+            if (count) count.textContent = `(${totalCount} article${totalCount > 1 ? 's' : ''})`;
+            let total = 0;
+            if (!cartItems.length) {
+                list.innerHTML = '<p style="color:#777;font-size:11px;">Ton panier est vide.</p>';
+            } else {
+                cartItems.forEach(item => {
+                    const prod = products.find(p => Number(p.id) === Number(item.productId));
+                    const row = document.createElement('div');
+                    row.className = 'shop-cart-row';
+                    const label = document.createElement('div');
+                    label.style.cssText = 'min-width:0;flex:1;';
+                    const title = document.createElement('strong');
+                    title.textContent = prod ? prod.name : 'Produit indisponible';
+                    const detail = document.createElement('div');
+                    detail.style.cssText = 'color:#999;margin-top:3px;';
+                    if (prod && prod.isActive) {
+                        total += prod.price * item.quantity;
+                        detail.textContent = `${prod.price} HYPEE × ${item.quantity}`;
+                        if (item.quantity > prod.stock) detail.textContent += ' · stock insuffisant';
+                    } else {
+                        detail.textContent = 'Ce produit n’est plus disponible';
+                    }
+                    label.append(title, detail);
+                    const controls = document.createElement('div');
+                    controls.className = 'shop-cart-controls';
+                    const minus = document.createElement('button');
+                    minus.type = 'button'; minus.textContent = '−';
+                    minus.onclick = () => changeCartQuantity(item.id, -1);
+                    const qty = document.createElement('span'); qty.textContent = String(item.quantity);
+                    const plus = document.createElement('button');
+                    plus.type = 'button'; plus.textContent = '+';
+                    plus.disabled = !prod || !prod.isActive || item.quantity >= prod.stock;
+                    plus.onclick = () => changeCartQuantity(item.id, 1);
+                    const remove = document.createElement('button');
+                    remove.type = 'button'; remove.textContent = '×'; remove.title = 'Retirer';
+                    remove.onclick = () => removeCartItem(item.id);
+                    controls.append(minus, qty, plus, remove);
+                    row.append(label, controls);
+                    list.appendChild(row);
+                });
+            }
+            totalEl.textContent = total.toFixed(9) + ' HYPEE';
+        }
 
-            orders.unshift({
-                id: ++orderSeq,
-                productId: prod.id,
-                name: prod.name,
-                price: prod.price,
-                buyer: currentUser.username,
-                ts: Date.now(),
-                status: 'pending'
-            });
-            pushNovelty('profile-view', 'order', ADMIN_USERNAME);
+        async function addToCart(productId) {
+            if (!currentUser || currentUser.isAdmin) return;
+            const prod = products.find(p => Number(p.id) === Number(productId));
+            if (!prod || !prod.isActive || prod.stock <= 0) {
+                showToast('Ce produit n’est plus disponible.');
+                return;
+            }
+            const existing = cartItems.find(item => Number(item.productId) === Number(productId));
+            if (existing) {
+                if (existing.quantity >= prod.stock) { showToast('La quantité disponible est atteinte.'); return; }
+                const { error } = await sb.from('cart_items')
+                    .update({ quantity: existing.quantity + 1, updated_at: new Date().toISOString() })
+                    .eq('id', existing.id).eq('user_id', currentUser.authId);
+                if (error) { console.error('Mise à jour panier:', error); showToast('Impossible de modifier le panier.'); return; }
+                existing.quantity += 1;
+            } else {
+                const { data, error } = await sb.from('cart_items')
+                    .insert({ user_id: currentUser.authId, product_id: productId, quantity: 1 })
+                    .select('id,user_id,product_id,quantity').single();
+                if (error) {
+                    console.error('Ajout panier:', error);
+                    showToast('Impossible d’ajouter ce produit au panier.');
+                    return;
+                }
+                cartItems.push({ id: data.id, userId: data.user_id, productId: data.product_id, quantity: data.quantity });
+            }
+            renderCart();
+            showToast('Produit ajouté au panier.');
+        }
 
-            renderPurchaseHistory();
-            showToast(`Commande envoyée à l'admin : ${prod.name} !`);
+        async function changeCartQuantity(cartItemId, delta) {
+            if (!currentUser || currentUser.isAdmin) return;
+            const item = cartItems.find(row => Number(row.id) === Number(cartItemId));
+            if (!item) return;
+            const prod = products.find(p => Number(p.id) === Number(item.productId));
+            const next = item.quantity + delta;
+            if (next <= 0) { await removeCartItem(cartItemId); return; }
+            if (!prod || !prod.isActive || next > prod.stock) { showToast('Quantité supérieure au stock disponible.'); return; }
+            const { error } = await sb.from('cart_items')
+                .update({ quantity: next, updated_at: new Date().toISOString() })
+                .eq('id', item.id).eq('user_id', currentUser.authId);
+            if (error) { console.error('Quantité panier:', error); showToast('Modification impossible.'); return; }
+            item.quantity = next;
+            renderCart();
+        }
+
+        async function removeCartItem(cartItemId) {
+            if (!currentUser || currentUser.isAdmin) return;
+            const item = cartItems.find(row => Number(row.id) === Number(cartItemId));
+            if (!item) return;
+            const { error } = await sb.from('cart_items').delete()
+                .eq('id', item.id).eq('user_id', currentUser.authId);
+            if (error) { console.error('Suppression panier:', error); showToast('Impossible de retirer cet article.'); return; }
+            cartItems = cartItems.filter(row => Number(row.id) !== Number(cartItemId));
+            renderCart();
+        }
+
+        async function setProductActive(productId, isActive) {
+            if (!requireAdmin()) return;
+            const { error } = await sb.from('products')
+                .update({ is_active: isActive, updated_at: new Date().toISOString() })
+                .eq('id', productId);
+            if (error) { console.error('Publication produit:', error); showToast('Modification du produit impossible.'); return; }
+            await loadShopData();
+            showToast(isActive ? 'Produit publié.' : 'Produit dépublié.');
         }
 
         function orderStatusLabel(status) {
@@ -3147,29 +3340,24 @@
             if (!list) return;
             const isAdmin = !!(currentUser && currentUser.isAdmin);
             if (section) section.style.display = isAdmin ? 'none' : '';
-
             const mine = currentUser ? orders.filter(o => o.buyer === currentUser.username) : [];
             list.innerHTML = '';
             if (mine.length === 0) {
-                list.innerHTML = '<p style="text-align:center; color:#666; font-size:11px; padding:10px;">Aucun achat effectué.</p>';
+                list.innerHTML = '<p style="text-align:center;color:#666;font-size:11px;padding:10px;">Aucun achat effectué pour le moment.</p>';
                 return;
             }
-
             mine.forEach(o => {
                 const el = document.createElement('div');
                 el.className = 'history-item';
                 const left = document.createElement('div');
-                const name = document.createElement('strong');
-                name.textContent = o.name;
-                const meta = document.createElement('div');
-                meta.style.cssText = 'font-size: 10px; color: #666;';
-                meta.textContent = new Date(o.ts).toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) + ' · ' + orderStatusLabel(o.status);
+                const name = document.createElement('strong'); name.textContent = o.name;
+                const meta = document.createElement('div'); meta.style.cssText = 'font-size:10px;color:#666;';
+                meta.textContent = new Date(o.ts).toLocaleDateString('fr-FR') + ' · ' + orderStatusLabel(o.status);
                 left.append(name, meta);
                 const right = document.createElement('div');
-                right.style.cssText = 'color: ' + (o.status === 'refused' ? '#34d399' : '#fe2c55') + '; font-weight: bold;';
-                right.textContent = (o.status === 'refused' ? '±0' : '-' + o.price) + ' HYPEE';
-                el.append(left, right);
-                list.appendChild(el);
+                right.style.cssText = 'color:#fe2c55;font-weight:bold;';
+                right.textContent = '-' + o.price + ' HYPEE';
+                el.append(left, right); list.appendChild(el);
             });
         }
 
@@ -3180,8 +3368,11 @@
 
         function closeAddProductModal() {
             document.getElementById('add-product-modal').style.display = 'none';
+            if (newProductImgUrl) URL.revokeObjectURL(newProductImgUrl);
             newProductImgUrl = null;
-            document.getElementById('product-img-preview').style.display = 'none';
+            newProductImageFile = null;
+            const preview = document.getElementById('product-img-preview');
+            if (preview) preview.style.display = 'none';
         }
 
         function triggerProductImageUpload() {
@@ -3189,50 +3380,68 @@
         }
 
         async function previewProductImage(event) {
-            const file = event.target.files[0];
-            if (file) {
-                try {
-                    const optimized = await compressHypieImage(file, { maxSide: 1000, quality: 0.80 });
-                    newProductImgUrl = URL.createObjectURL(optimized);
-                    const preview = document.getElementById('product-img-preview');
-                    preview.textContent = `Image optimisée ✓ (${formatMediaSize(file.size)} → ${formatMediaSize(optimized.size)})`;
-                    preview.style.display = 'block';
-                } catch (err) { showToast("Impossible d'optimiser cette image."); }
+            const file = event.target.files && event.target.files[0];
+            if (!file) return;
+            try {
+                const optimized = await compressHypieImage(file, { maxSide: 1000, quality: 0.80 });
+                if (newProductImgUrl) URL.revokeObjectURL(newProductImgUrl);
+                newProductImageFile = optimized;
+                newProductImgUrl = URL.createObjectURL(optimized);
+                const preview = document.getElementById('product-img-preview');
+                preview.textContent = `Image optimisée ✓ (${formatMediaSize(file.size)} → ${formatMediaSize(optimized.size)})`;
+                preview.style.display = 'block';
+            } catch (err) {
+                console.error('Optimisation image produit:', err);
+                showToast("Impossible d'optimiser cette image.");
             }
         }
 
-        function addNewProduct() {
+        async function addNewProduct() {
             if (!requireAdmin()) return;
             const name = document.getElementById('new-name').value.trim();
-            const price = parseFloat(document.getElementById('new-price').value);
-            const icon = document.getElementById('new-icon').value.trim() || '📦';
-
-            if (!name || isNaN(price) || price <= 0) {
-                showToast("Veuillez entrer un nom et un prix valide !");
+            const description = document.getElementById('new-description').value.trim();
+            const category = document.getElementById('new-category').value.trim();
+            const price = Number(document.getElementById('new-price').value);
+            const stock = Number.parseInt(document.getElementById('new-stock').value, 10);
+            if (!name || !Number.isFinite(price) || price <= 0 || !Number.isInteger(stock) || stock < 0 || !Number.isFinite(price) || Number(price.toFixed(9)) !== price) {
+                showToast('Vérifie le nom, le prix (9 décimales maximum) et le stock.');
                 return;
             }
-
-            products.push({ id: ++productSeq, name, price, icon, imgUrl: newProductImgUrl });
-            pushNovelty('shop-view', 'product');
-            renderProducts();
-
-            document.getElementById('new-name').value = '';
-            document.getElementById('new-price').value = '';
-            document.getElementById('new-icon').value = '';
-            document.getElementById('new-product-img-file').value = '';
-            closeAddProductModal();
-            showToast("Produit ajouté à la boutique !");
+            const submit = document.querySelector('#add-product-modal button[onclick="addNewProduct()"]');
+            if (submit) { submit.disabled = true; submit.textContent = 'Publication…'; }
+            try {
+                let imageUrl = null;
+                if (newProductImageFile) {
+                    imageUrl = await uploadHypieMedia('products', currentUser.authId, newProductImageFile, 'product');
+                }
+                const { error } = await sb.from('products').insert({
+                    name,
+                    description: description || null,
+                    category: category || null,
+                    price,
+                    stock,
+                    image_url: imageUrl,
+                    is_active: true
+                });
+                if (error) throw error;
+                ['new-name','new-description','new-category','new-price'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+                document.getElementById('new-stock').value = '1';
+                document.getElementById('new-product-img-file').value = '';
+                closeAddProductModal();
+                await loadShopData();
+                pushNovelty('shop-view', 'product');
+                showToast('Produit publié dans la boutique HYPIE.');
+            } catch (err) {
+                console.error('Publication produit:', err);
+                showToast('Publication impossible : ' + (err.message || 'erreur Supabase'));
+            } finally {
+                if (submit) { submit.disabled = false; submit.textContent = 'Ajouter'; }
+            }
         }
 
         function removeProduct(productId) {
-            if (!requireAdmin()) return;
-            const prod = products.find(p => p.id === productId);
-            if (!prod) return;
-            if (confirm(`Retirer « ${prod.name} » de la boutique ?`)) {
-                products = products.filter(p => p.id !== productId);
-                renderProducts();
-                showToast("Produit retiré de la boutique");
-            }
+            // La suppression physique est évitée : on conserve l'historique et on dépublie.
+            return setProductActive(productId, false);
         }
 
         function switchView(viewId, btnElement) {
@@ -3257,7 +3466,10 @@
             if (viewId === 'profile-view') {
                 renderProfileView();
             } else if (viewId === 'shop-view') {
-                renderProducts();
+                loadShopData().catch(err => {
+                    console.error('Actualisation boutique HYPIE:', err);
+                    showToast('Impossible d’actualiser la boutique.');
+                });
                 renderPurchaseHistory();
             } else if (viewId === 'challenges-view') {
                 loadHypieChallenges().then(renderChallenges).catch(err => {
