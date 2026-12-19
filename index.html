@@ -1944,6 +1944,7 @@
         let shopLoading = false;
         let productSeq = 0;
         let orders = [];           // commandes réelles chargées depuis Supabase pour le tableau admin
+        let myPurchaseHistory = []; // historique réel des achats du membre connecté
         let adminOrdersLoading = false;
         let adminOrdersError = '';
         let orderSeq = 0;
@@ -2450,6 +2451,7 @@
             renderLiveMessages();
             renderChallenges();
             renderPurchaseHistory();
+            if (!currentUser.isAdmin) loadMyPurchaseHistory();
             applyRoleUI();
             loadShopData().catch(err => {
                 console.error('Chargement boutique HYPIE:', err);
@@ -3203,6 +3205,14 @@
                     btn.onclick = () => addToCart(prod.id);
                 }
                 bottom.appendChild(btn);
+                if (isAdmin) {
+                    const deleteBtn = document.createElement('button');
+                    deleteBtn.type = 'button';
+                    deleteBtn.textContent = '🗑 Supprimer';
+                    deleteBtn.style.cssText = 'width:100%;margin-top:6px;background:#44202a;color:#ff9aaa;border:1px solid #743044;padding:7px;border-radius:6px;font-size:11px;font-weight:bold;cursor:pointer;';
+                    deleteBtn.onclick = () => removeProduct(prod.id);
+                    bottom.appendChild(deleteBtn);
+                }
                 card.append(top, bottom);
                 grid.appendChild(card);
             });
@@ -3398,7 +3408,7 @@
                 localStorage.removeItem(key);
                 await loadHypeeWallet();
                 await loadShopData();
-                renderPurchaseHistory();
+                await loadMyPurchaseHistory();
                 if (note) note.textContent = `Achat confirmé · commande #${orderId}. Ton portefeuille et ton panier ont été actualisés.`;
                 showToast(`Achat confirmé · commande #${orderId}`);
             } catch (err) {
@@ -3431,30 +3441,88 @@
             return status === 'done' ? 'Traitée ✓' : status === 'refused' ? 'Refusée · remboursée' : 'En attente';
         }
 
+        async function loadMyPurchaseHistory() {
+            const list = document.getElementById('purchase-history-list');
+            if (!list || !currentUser || currentUser.isAdmin || !currentUser.authId) return;
+            list.innerHTML = '<p style="text-align:center;color:#888;font-size:11px;padding:10px;">Chargement de tes achats…</p>';
+            try {
+                const { data: orderRows, error: orderError } = await sb
+                    .from('orders')
+                    .select('id,created_at,total_amount,currency,status,payment_status')
+                    .eq('user_id', currentUser.authId)
+                    .order('created_at', { ascending: false })
+                    .limit(50);
+                if (orderError) throw orderError;
+
+                const rows = orderRows || [];
+                const ids = rows.map(row => row.id);
+                let itemRows = [];
+                if (ids.length) {
+                    const { data, error } = await sb
+                        .from('orders_items')
+                        .select('order_id,product_id,quantity,unit_price,subtotal')
+                        .in('order_id', ids);
+                    if (error) throw error;
+                    itemRows = data || [];
+                }
+
+                const productNames = new Map(products.map(p => [Number(p.id), p.name]));
+                const grouped = {};
+                itemRows.forEach(item => {
+                    (grouped[item.order_id] ||= []).push(item);
+                });
+                myPurchaseHistory = rows.map(row => {
+                    const items = grouped[row.id] || [];
+                    const labels = items.map(item =>
+                        `${productNames.get(Number(item.product_id)) || ('Produit #' + item.product_id)} × ${Number(item.quantity || 0)}`
+                    );
+                    return {
+                        id: row.id,
+                        ts: row.created_at,
+                        price: Number(row.total_amount || 0),
+                        currency: row.currency || 'HYPEE',
+                        status: row.status || 'unknown',
+                        paymentStatus: row.payment_status || 'unknown',
+                        labels
+                    };
+                });
+                renderPurchaseHistory();
+            } catch (err) {
+                console.error('Historique des achats HYPIE:', err);
+                list.innerHTML = '<p style="text-align:center;color:#ff8a8a;font-size:11px;padding:10px;">Historique indisponible : ' +
+                    String(err.message || 'erreur de lecture') + '</p>';
+            }
+        }
+
         function renderPurchaseHistory() {
             const list = document.getElementById('purchase-history-list');
             const section = document.getElementById('history-section');
             if (!list) return;
             const isAdmin = !!(currentUser && currentUser.isAdmin);
             if (section) section.style.display = isAdmin ? 'none' : '';
-            const mine = currentUser ? orders.filter(o => o.buyer === currentUser.username) : [];
-            list.innerHTML = '';
-            if (mine.length === 0) {
+            list.replaceChildren();
+            if (isAdmin) return;
+            if (!myPurchaseHistory.length) {
                 list.innerHTML = '<p style="text-align:center;color:#666;font-size:11px;padding:10px;">Aucun achat effectué pour le moment.</p>';
                 return;
             }
-            mine.forEach(o => {
+            myPurchaseHistory.forEach(o => {
                 const el = document.createElement('div');
                 el.className = 'history-item';
                 const left = document.createElement('div');
-                const name = document.createElement('strong'); name.textContent = o.name;
-                const meta = document.createElement('div'); meta.style.cssText = 'font-size:10px;color:#666;';
-                meta.textContent = new Date(o.ts).toLocaleDateString('fr-FR') + ' · ' + orderStatusLabel(o.status);
+                const name = document.createElement('strong');
+                name.textContent = `Commande #${o.id}`;
+                const meta = document.createElement('div');
+                meta.style.cssText = 'font-size:10px;color:#888;line-height:1.5;';
+                const date = o.ts ? new Date(o.ts).toLocaleString('fr-FR') : '';
+                meta.textContent = `${date} · ${o.status} · paiement ${o.paymentStatus}` +
+                    (o.labels.length ? ' · ' + o.labels.join(', ') : '');
                 left.append(name, meta);
                 const right = document.createElement('div');
-                right.style.cssText = 'color:#fe2c55;font-weight:bold;';
-                right.textContent = '-' + o.price + ' HYPEE';
-                el.append(left, right); list.appendChild(el);
+                right.style.cssText = 'color:#fe2c55;font-weight:bold;white-space:nowrap;';
+                right.textContent = '-' + o.price.toFixed(9) + ' ' + o.currency;
+                el.append(left, right);
+                list.appendChild(el);
             });
         }
 
@@ -3536,9 +3604,34 @@
             }
         }
 
-        function removeProduct(productId) {
-            // La suppression physique est évitée : on conserve l'historique et on dépublie.
-            return setProductActive(productId, false);
+        async function removeProduct(productId) {
+            if (!requireAdmin()) return;
+            const product = products.find(p => Number(p.id) === Number(productId));
+            if (!product) return;
+            if (!confirm(`Supprimer « ${product.name} » ? Si ce produit figure déjà dans une commande, il sera simplement dépublié afin de préserver l'historique.`)) return;
+            try {
+                const { count, error: countError } = await sb
+                    .from('orders_items')
+                    .select('id', { count: 'exact', head: true })
+                    .eq('product_id', productId);
+                if (countError) throw countError;
+
+                if ((count || 0) > 0) {
+                    const { error } = await sb.from('products')
+                        .update({ is_active: false, updated_at: new Date().toISOString() })
+                        .eq('id', productId);
+                    if (error) throw error;
+                    showToast('Produit déjà commandé : il a été dépublié pour préserver les historiques.');
+                } else {
+                    const { error } = await sb.from('products').delete().eq('id', productId);
+                    if (error) throw error;
+                    showToast('Produit supprimé.');
+                }
+                await loadShopData();
+            } catch (err) {
+                console.error('Suppression produit HYPIE:', err);
+                showToast('Suppression impossible : ' + (err.message || 'erreur Supabase'));
+            }
         }
 
         function switchView(viewId, btnElement) {
@@ -3567,6 +3660,7 @@
                     console.error('Actualisation boutique HYPIE:', err);
                     showToast('Impossible d’actualiser la boutique.');
                 });
+                if (!currentUser?.isAdmin) loadMyPurchaseHistory();
                 renderPurchaseHistory();
             } else if (viewId === 'challenges-view') {
                 loadHypieChallenges().then(renderChallenges).catch(err => {
@@ -5287,11 +5381,37 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
             gamificationPosts=gamificationPosts.filter(p=>p.id!==id); renderGamification(); showToast('Publication supprimée.');
         }
 
+        async function loadAdminMemberProfiles() {
+            if (!requireAdmin()) return;
+            try {
+                const { data, error } = await sb.rpc('admin_list_hypee_members');
+                if (error) throw error;
+                (data || []).forEach(row => {
+                    const username = row.username;
+                    if (!username) return;
+                    const existing = usersDB[username] || {};
+                    usersDB[username] = {
+                        ...existing,
+                        authId: row.user_id,
+                        username,
+                        fullname: row.full_name || username,
+                        isAdmin: false,
+                        balance: Number(row.balance || 0)
+                    };
+                });
+                renderAdminPanel();
+            } catch (err) {
+                console.error('Liste des membres admin:', err);
+                showToast('Impossible de charger les comptes membres : ' + (err.message || 'erreur Supabase'));
+            }
+        }
+
         function openAdminPanel() {
             if (!requireAdmin()) return;
             document.getElementById('admin-modal').classList.add('open');
             markNoveltySeen(n => n.kind === 'order');
             showAdminTab(adminTab);
+            loadAdminMemberProfiles();
         }
 
         function closeAdminPanel() {
@@ -5353,7 +5473,7 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
             if (!sel || !list) return;
             const query = (document.getElementById('admin-bal-search')?.value || '').trim().toLocaleLowerCase('fr');
             const previous = sel.value;
-            const all = Object.keys(usersDB);
+            const all = Object.keys(usersDB).filter(u => usersDB[u]?.authId && !usersDB[u]?.isAdmin);
             const usernames = all.filter(u => adminMatchesQuery(u, query));
 
             sel.innerHTML = '';
@@ -5428,29 +5548,45 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
             }
         }
 
-        function applyAdminBalance() {
+        async function applyAdminBalance() {
             if (!requireAdmin()) return;
             const target = document.getElementById('admin-bal-user').value;
             const type = document.getElementById('admin-bal-type').value;
-            const amount = parseFloat(document.getElementById('admin-bal-amount').value);
+            const amount = Number(document.getElementById('admin-bal-amount').value);
             const note = document.getElementById('admin-bal-note').value.trim();
+            const targetUser = usersDB[target];
 
-            if (!target || !usersDB[target]) { showToast("Choisis un compte."); return; }
-            if (!Number.isFinite(amount) || amount <= 0) { showToast("Entre un montant valide."); return; }
-
-            const delta = type === 'debit' ? -amount : amount;
-            if (!adjustBalance(target, delta)) {
-                showToast(`Débit impossible : le solde de @${target} est insuffisant.`);
-                return;
+            if (!target || !targetUser?.authId) { showToast("Choisis un compte membre valide."); return; }
+            if (!Number.isFinite(amount) || amount <= 0 || Number(amount.toFixed(9)) !== amount) {
+                showToast("Entre un montant positif avec 9 décimales maximum."); return;
             }
+            if (targetUser.isAdmin) { showToast("Cette opération vise un compte membre, pas le compte admin."); return; }
 
-            adminLog.unshift({ ts: Date.now(), target, delta, note });
-            pushNovelty('profile-view', 'balance', target);
+            const button = document.querySelector('#admin-pane-balances button[onclick="applyAdminBalance()"]');
+            if (button) { button.disabled = true; button.textContent = 'Opération…'; }
+            try {
+                const { data, error } = await sb.rpc('admin_adjust_hypee', {
+                    p_target_user_id: targetUser.authId,
+                    p_amount: amount,
+                    p_operation: type,
+                    p_note: note || null
+                });
+                if (error) throw error;
 
-            document.getElementById('admin-bal-amount').value = '';
-            document.getElementById('admin-bal-note').value = '';
-            renderAdminPanel();
-            showToast(`${delta > 0 ? 'Versement' : 'Débit'} de ${amount} HYPEE : ${displayName(target)}`);
+                const delta = type === 'debit' ? -amount : amount;
+                if (targetUser) targetUser.balance = Number(data || 0);
+                adminLog.unshift({ ts: Date.now(), target, delta, note });
+                await loadHypeeWallet();
+                renderAdminPanel();
+                document.getElementById('admin-bal-amount').value = '';
+                document.getElementById('admin-bal-note').value = '';
+                showToast(`${type === 'credit' ? 'Crédit' : 'Débit'} confirmé : ${amount.toFixed(9)} HYPEE pour @${target}.`);
+            } catch (err) {
+                console.error('Ajustement admin HYPEE:', err);
+                showToast('Opération refusée : ' + (err.message || 'erreur Supabase'));
+            } finally {
+                if (button) { button.disabled = false; button.textContent = 'Valider l’opération'; }
+            }
         }
 
         async function loadAdminOrders() {
