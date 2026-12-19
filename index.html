@@ -3261,6 +3261,12 @@
                 });
             }
             totalEl.textContent = total.toFixed(9) + ' HYPEE';
+            const checkoutButton = document.getElementById('shop-checkout-btn');
+            if (checkoutButton) {
+                checkoutButton.disabled = cartItems.length === 0;
+                checkoutButton.style.background = cartItems.length ? 'linear-gradient(45deg,#fe2c55,#a855f7)' : '#333';
+                checkoutButton.style.color = cartItems.length ? '#fff' : '#888';
+            }
         }
 
         async function addToCart(productId) {
@@ -3318,6 +3324,95 @@
             if (error) { console.error('Suppression panier:', error); showToast('Impossible de retirer cet article.'); return; }
             cartItems = cartItems.filter(row => Number(row.id) !== Number(cartItemId));
             renderCart();
+        }
+
+        // Identifiant conservé jusqu'à confirmation du serveur : une relance après
+        // une coupure réseau réutilise la même référence et évite un double débit.
+        function getHypieCheckoutRequestId() {
+            const key = `hypie_checkout_request_${currentUser.authId}`;
+            let requestId = localStorage.getItem(key);
+            if (!requestId) {
+                requestId = (window.crypto && crypto.randomUUID)
+                    ? crypto.randomUUID()
+                    : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+                        const r = Math.random() * 16 | 0;
+                        return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+                    });
+                localStorage.setItem(key, requestId);
+            }
+            return { key, requestId };
+        }
+
+        async function checkoutHypieCart() {
+            if (!currentUser || currentUser.isAdmin) return;
+            const button = document.getElementById('shop-checkout-btn');
+            const note = document.getElementById('shop-cart-note');
+            if (!cartItems.length) {
+                showToast('Ton panier est vide.');
+                return;
+            }
+            if (!hypeeWalletLoaded) {
+                const loaded = await loadHypeeWallet();
+                if (!loaded) {
+                    showToast('Portefeuille HYPEE indisponible.');
+                    return;
+                }
+            }
+
+            // Contrôle de confort uniquement : le serveur recalcule prix, stock et solde.
+            let indicativeTotal = 0;
+            for (const item of cartItems) {
+                const product = products.find(p => Number(p.id) === Number(item.productId));
+                if (!product || !product.isActive || item.quantity < 1 || item.quantity > product.stock) {
+                    showToast('Un article du panier n’est plus disponible ou son stock est insuffisant.');
+                    await loadShopData();
+                    return;
+                }
+                indicativeTotal += product.price * item.quantity;
+            }
+            if (currentHypeeBalance + 1e-9 < indicativeTotal) {
+                showToast('Solde HYPEE insuffisant.');
+                return;
+            }
+
+            if (button) {
+                button.disabled = true;
+                button.textContent = 'Achat en cours…';
+                button.style.background = '#555';
+                button.style.color = '#ddd';
+            }
+            if (note) note.textContent = 'Ne ferme pas la page pendant la confirmation. En cas de coupure, réessaie : la même référence sera réutilisée.';
+            try {
+                const { key, requestId } = getHypieCheckoutRequestId();
+                const { data: orderId, error } = await sb.rpc('checkout_hypie_cart', {
+                    p_request_id: requestId
+                });
+                if (error) throw error;
+                if (orderId === null || orderId === undefined) {
+                    throw new Error('Le serveur n’a pas retourné de numéro de commande.');
+                }
+
+                // Le serveur a confirmé la transaction : on peut oublier la référence.
+                localStorage.removeItem(key);
+                await loadHypeeWallet();
+                await loadShopData();
+                renderPurchaseHistory();
+                if (note) note.textContent = `Achat confirmé · commande #${orderId}. Ton portefeuille et ton panier ont été actualisés.`;
+                showToast(`Achat confirmé · commande #${orderId}`);
+            } catch (err) {
+                console.error('Paiement boutique HYPIE:', err);
+                // Ne surtout pas supprimer la référence en cas d'erreur réseau :
+                // le résultat serveur peut être inconnu, la relance doit être idempotente.
+                if (note) note.textContent = 'Confirmation non reçue. Vérifie ta connexion puis réessaie : la référence sécurisée sera conservée.';
+                showToast('Achat non confirmé : ' + (err.message || 'erreur de connexion'));
+            } finally {
+                if (button) {
+                    button.disabled = !cartItems.length;
+                    button.textContent = 'Confirmer l’achat';
+                    button.style.background = cartItems.length ? 'linear-gradient(45deg,#fe2c55,#a855f7)' : '#333';
+                    button.style.color = cartItems.length ? '#fff' : '#888';
+                }
+            }
         }
 
         async function setProductActive(productId, isActive) {
