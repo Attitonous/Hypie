@@ -1943,7 +1943,9 @@
         let cartItems = [];        // panier persistant Supabase
         let shopLoading = false;
         let productSeq = 0;
-        let orders = [];           // historique local historique, remplacé par les commandes Supabase après le moteur de paiement
+        let orders = [];           // commandes réelles chargées depuis Supabase pour le tableau admin
+        let adminOrdersLoading = false;
+        let adminOrdersError = '';
         let orderSeq = 0;
         let adminLog = [];         // opérations de solde { ts, target, delta, note }
         let adminTab = 'balances';
@@ -5304,6 +5306,7 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
                 document.getElementById('admin-pane-' + t).style.display = t === tab ? 'block' : 'none';
             });
             renderAdminPanel();
+            if (tab === 'orders') loadAdminOrders();
         }
 
         function adminEmpty(text) {
@@ -5327,8 +5330,8 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
 
         function renderAdminPanel() {
             if (!currentUser || !currentUser.isAdmin) return;
-            const pending = orders.filter(o => o.status === 'pending').length;
-            document.getElementById('admin-orders-count').textContent = pending ? String(pending) : '';
+            const orderCount = orders.length;
+            document.getElementById('admin-orders-count').textContent = orderCount ? String(orderCount) : '';
             if (adminTab === 'balances') renderAdminBalances();
             else if (adminTab === 'orders') renderAdminOrders();
             else if (adminTab === 'videos') renderAdminVideos();
@@ -5450,49 +5453,139 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
             showToast(`${delta > 0 ? 'Versement' : 'Débit'} de ${amount} HYPEE : ${displayName(target)}`);
         }
 
+        async function loadAdminOrders() {
+            if (!currentUser || !currentUser.isAdmin || !currentUser.authId || adminOrdersLoading) return;
+            adminOrdersLoading = true;
+            adminOrdersError = '';
+            const pane = document.getElementById('admin-pane-orders');
+            if (pane) {
+                pane.innerHTML = '';
+                pane.appendChild(adminEmpty('Chargement des commandes…'));
+            }
+            try {
+                const { data: orderRows, error: orderError } = await sb
+                    .from('orders')
+                    .select('id,created_at,user_id,total_amount,currency,status,payment_status,payment_reference')
+                    .order('created_at', { ascending: false })
+                    .limit(100);
+                if (orderError) throw orderError;
+
+                const rows = orderRows || [];
+                const buyerIds = [...new Set(rows.map(row => row.user_id).filter(Boolean))];
+                const orderIds = rows.map(row => row.id);
+                const profileMap = {};
+                const itemsByOrder = {};
+
+                if (buyerIds.length) {
+                    const { data: profileRows, error: profileError } = await sb
+                        .from('profiles')
+                        .select('id,username,full_name')
+                        .in('id', buyerIds);
+                    if (profileError) throw profileError;
+                    (profileRows || []).forEach(profile => { profileMap[profile.id] = profile; });
+                }
+
+                if (orderIds.length) {
+                    const { data: itemRows, error: itemError } = await sb
+                        .from('orders_items')
+                        .select('order_id,product_id,quantity,unit_price,subtotal')
+                        .in('order_id', orderIds);
+                    if (itemError) throw itemError;
+                    (itemRows || []).forEach(item => {
+                        (itemsByOrder[item.order_id] ||= []).push(item);
+                    });
+                }
+
+                orders = rows.map(row => {
+                    const profile = profileMap[row.user_id] || {};
+                    const items = itemsByOrder[row.id] || [];
+                    const itemLabels = items.map(item => {
+                        const product = products.find(p => Number(p.id) === Number(item.product_id));
+                        const label = product?.name || ('Produit #' + item.product_id);
+                        return `${label} × ${Number(item.quantity || 0)}`;
+                    });
+                    return {
+                        id: row.id,
+                        ts: row.created_at,
+                        buyer: profile.username || profile.full_name || row.user_id || 'Membre inconnu',
+                        buyerName: profile.full_name || profile.username || 'Membre',
+                        price: Number(row.total_amount || 0),
+                        currency: row.currency || 'HYPEE',
+                        status: row.status || 'unknown',
+                        paymentStatus: row.payment_status || 'unknown',
+                        paymentReference: row.payment_reference || '',
+                        items,
+                        itemLabels
+                    };
+                });
+                adminOrdersLoading = false;
+                renderAdminOrders();
+                const count = document.getElementById('admin-orders-count');
+                if (count) count.textContent = orders.length ? String(orders.length) : '';
+            } catch (err) {
+                adminOrdersError = err?.message || 'Erreur inconnue';
+                console.error('Chargement des commandes admin:', err);
+                adminOrdersLoading = false;
+                renderAdminOrders();
+            } finally {
+                adminOrdersLoading = false;
+            }
+        }
+
         function renderAdminOrders() {
             const pane = document.getElementById('admin-pane-orders');
+            if (!pane) return;
             pane.innerHTML = '';
-            if (orders.length === 0) {
-                pane.appendChild(adminEmpty("Aucune commande reçue pour le moment."));
+
+            const toolbar = document.createElement('div');
+            toolbar.className = 'admin-row';
+            toolbar.style.marginBottom = '10px';
+            const heading = document.createElement('strong');
+            heading.className = 'grow';
+            heading.textContent = `${orders.length} commande(s)`;
+            const refresh = document.createElement('button');
+            refresh.className = 'admin-btn';
+            refresh.textContent = adminOrdersLoading ? 'Actualisation…' : '↻ Actualiser';
+            refresh.disabled = adminOrdersLoading;
+            refresh.onclick = () => loadAdminOrders();
+            toolbar.append(heading, refresh);
+            pane.appendChild(toolbar);
+
+            if (adminOrdersError) {
+                pane.appendChild(adminEmpty('Impossible de charger les commandes : ' + adminOrdersError));
                 return;
             }
+            if (adminOrdersLoading && orders.length === 0) {
+                pane.appendChild(adminEmpty('Chargement des commandes…'));
+                return;
+            }
+            if (orders.length === 0) {
+                pane.appendChild(adminEmpty('Aucune commande enregistrée pour le moment.'));
+                return;
+            }
+
             orders.forEach(o => {
                 const card = document.createElement('div');
                 card.className = 'session-card';
-
                 const head = document.createElement('div');
                 head.className = 'admin-row';
                 const title = document.createElement('strong');
                 title.className = 'grow';
-                title.textContent = o.name + ' · ' + o.price + ' HYPEE';
+                title.textContent = `Commande #${o.id} · ${o.price.toFixed(4)} ${o.currency}`;
                 const chip = document.createElement('span');
-                chip.className = 'admin-chip ' + o.status;
-                chip.textContent = orderStatusLabel(o.status);
+                chip.className = 'admin-chip';
+                chip.textContent = `${o.status} · paiement ${o.paymentStatus}`;
                 head.append(title, chip);
 
                 const meta = document.createElement('small');
-                meta.appendChild(document.createTextNode('Commande #' + o.id + ' de '));
+                meta.appendChild(document.createTextNode('Acheteur : '));
                 meta.appendChild(buildNameNode(o.buyer));
-                meta.appendChild(document.createTextNode(' (@' + o.buyer + ') · ' + new Date(o.ts).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })));
+                meta.appendChild(document.createTextNode(` (@${o.buyer}) · ${new Date(o.ts).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}`));
 
-                card.append(head, meta);
-
-                if (o.status === 'pending') {
-                    const actions = document.createElement('div');
-                    actions.className = 'admin-row';
-                    actions.style.marginTop = '8px';
-                    const ok = document.createElement('button');
-                    ok.className = 'admin-btn ok';
-                    ok.textContent = '✅ Traiter';
-                    ok.onclick = () => processOrder(o.id);
-                    const no = document.createElement('button');
-                    no.className = 'admin-btn danger';
-                    no.textContent = '↩ Refuser et rembourser';
-                    no.onclick = () => refuseOrder(o.id);
-                    actions.append(ok, no);
-                    card.appendChild(actions);
-                }
+                const itemLine = document.createElement('div');
+                itemLine.style.cssText = 'font-size:12px;color:#ccc;margin-top:8px;';
+                itemLine.textContent = o.itemLabels.length ? o.itemLabels.join(' · ') : 'Détail des articles indisponible';
+                card.append(head, meta, itemLine);
                 pane.appendChild(card);
             });
         }
