@@ -1787,6 +1787,10 @@
     <div style="padding:18px 14px 90px;">
      <h2 style="margin:8px 0 5px;">🖼️ ALBUM</h2>
      <p style="font-size:12px;color:#aaa;margin:0 0 16px;">La banque d’images HYPIE · inspirations, spots et culture skate.</p>
+     <div style="display:flex;gap:8px;margin-bottom:12px;">
+      <button type="button" class="challenge-btn" onclick="toggleAlbumUpload()" aria-expanded="false" id="album-add-toggle" style="min-width:48px;font-size:20px;">＋</button>
+      <span style="align-self:center;font-size:12px;color:#aaa;">Ajouter ou gérer tes photos</span>
+     </div>
      <div id="album-admin-form" style="display:none;background:#151515;border:1px solid #333;border-radius:12px;padding:12px;margin-bottom:16px;">
       <strong>＋ Ajouter à la banque d’images</strong>
       <input id="album-image-title" class="session-input" maxlength="90" placeholder="Titre de l’image" style="margin-top:10px;">
@@ -1794,7 +1798,7 @@
       <textarea id="album-image-description" class="session-input" maxlength="400" rows="2" placeholder="Description (facultatif)" style="margin-top:8px;"></textarea>
       <input id="album-image-files" class="session-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple style="margin-top:8px;">
       <button type="button" class="challenge-btn" onclick="uploadAlbumImages()" style="margin-top:10px;">＋ Publier les images</button>
-      <p style="font-size:11px;color:#999;margin:8px 0 0;">Publication réservée à l’administration. Images JPG, PNG, WEBP ou GIF · 10 Mo maximum par image.</p>
+      <p style="font-size:11px;color:#999;margin:8px 0 0;">Chaque membre peut ajouter ses photos et retirer uniquement ses propres publications. JPG, PNG, WEBP ou GIF · 10 Mo maximum par image.</p>
      </div>
      <div id="album-category-list" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;"></div>
      <div id="album-image-grid" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;" aria-live="polite"></div>
@@ -5330,7 +5334,9 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
         async function loadAlbumImages() {
             const grid = document.getElementById('album-image-grid');
             const form = document.getElementById('album-admin-form');
-            if (form) form.style.display = currentUser?.isAdmin ? 'block' : 'none';
+            const addToggle = document.getElementById('album-add-toggle');
+            if (addToggle) addToggle.disabled = !currentUser;
+            if (form && !currentUser) form.style.display = 'none';
             if (grid) grid.innerHTML = '<p style="color:#999;font-size:12px;">Chargement de la banque d’images…</p>';
             const { data, error } = await sb.from('album_images').select('*').eq('is_published', true).order('created_at', { ascending: false });
             if (error) {
@@ -5365,19 +5371,29 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
                 const cat = document.createElement('small'); cat.textContent = item.category || 'Divers'; cat.style.cssText = 'color:#aaa;font-size:10px;';
                 info.append(title, cat);
                 if (item.description) { const desc=document.createElement('p'); desc.textContent=item.description; desc.style.cssText='font-size:11px;color:#bbb;margin:6px 0 0;'; info.appendChild(desc); }
-                if (currentUser?.isAdmin) { const del=document.createElement('button'); del.type='button'; del.className='admin-btn danger'; del.textContent='Supprimer'; del.style.cssText='margin-top:8px;width:100%;'; del.onclick=()=>deleteAlbumImage(item); info.appendChild(del); }
+                if (currentUser && item.created_by === currentUser.authId) { const del=document.createElement('button'); del.type='button'; del.className='admin-btn danger'; del.textContent='－ Retirer ma photo'; del.style.cssText='margin-top:8px;width:100%;'; del.onclick=()=>deleteAlbumImage(item); info.appendChild(del); }
                 card.append(img,info); grid.appendChild(card);
             });
         }
 
+        function toggleAlbumUpload() {
+            if (!currentUser) { showToast('Connecte-toi pour ajouter une photo.'); return; }
+            const form=document.getElementById('album-admin-form');
+            const button=document.getElementById('album-add-toggle');
+            const opening=form.style.display==='none' || !form.style.display;
+            form.style.display=opening?'block':'none';
+            button.textContent=opening?'－':'＋';
+            button.setAttribute('aria-expanded',String(opening));
+        }
+
         async function uploadAlbumImages() {
-            if (!currentUser?.isAdmin) { showToast('Réservé à l’administration.'); return; }
+            if (!currentUser?.authId) { showToast('Connecte-toi pour ajouter une photo.'); return; }
             const input=document.getElementById('album-image-files'); const files=Array.from(input?.files || []);
             if (!files.length) { showToast('Sélectionne au moins une image.'); return; }
             const title=document.getElementById('album-image-title').value.trim();
             const category=document.getElementById('album-image-category').value.trim() || 'Divers';
             const description=document.getElementById('album-image-description').value.trim();
-            const button=document.querySelector('#album-admin-form button'); button.disabled=true;
+            const button=document.querySelector('#album-admin-form button[onclick="uploadAlbumImages()"]'); button.disabled=true;
             let successes=0;
             try {
                 for (const file of files) {
@@ -5398,7 +5414,8 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
         }
 
         async function deleteAlbumImage(item) {
-            if (!currentUser?.isAdmin || !confirm('Supprimer cette image de la banque HYPIE ?')) return;
+            if (!currentUser?.authId || item.created_by !== currentUser.authId) { showToast('Tu peux retirer uniquement tes propres photos.'); return; }
+            if (!confirm('Retirer cette photo de la banque HYPIE ?')) return;
             const {error}=await sb.from('album_images').delete().eq('id',item.id);
             if(error){showToast('Suppression impossible : '+error.message);return;}
             await sb.storage.from('album').remove([item.image_path]);
