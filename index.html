@@ -1516,7 +1516,14 @@
             box-shadow: 0 4px 10px rgba(0,0,0,0.5);
             text-align: center;
         }
-    </style>
+    
+        .hypie-dialog-backdrop{position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:20px}
+        .hypie-dialog{width:min(100%,420px);background:#17171b;color:#fff;border:1px solid #34343b;border-radius:20px;padding:22px;box-shadow:0 18px 60px rgba(0,0,0,.5)}
+        .hypie-dialog h3{font-size:19px;margin-bottom:12px}.hypie-dialog p{font-size:15px;line-height:1.5;color:#d2d2d8;margin-bottom:16px;white-space:pre-wrap}
+        .hypie-dialog input{width:100%;padding:13px;border-radius:12px;border:1px solid #555;background:#25252b;color:#fff;font-size:16px;margin:0 0 18px}
+        .hypie-dialog-actions{display:flex;justify-content:flex-end;gap:10px}.hypie-dialog-actions button{min-height:44px;padding:0 18px;border:0;border-radius:12px;font-weight:700;background:#333;color:#fff}.hypie-dialog-actions .primary{background:#ef2764;color:#fff}
+
+  </style>
  </head>
  <body>
   <div class="app-container" id="app-container">
@@ -2770,35 +2777,37 @@
         }
 
         async function deleteVideo(postId, event) {
-            event.stopPropagation();
-            if (confirm("Voulez-vous vraiment supprimer cette vidéo ?")) {
-                const post = posts.find(p => String(p.id) === String(postId));
-                if (post && currentUser && post.username === currentUser.username) {
-                    const { error } = await sb.from('posts').update({ status: 'deleted' }).eq('id', postId).eq('author_id', currentUser.authId);
-                    if (error) { console.error(error); showToast('Suppression non enregistrée.'); return; }
-                }
-                posts = posts.filter(p => String(p.id) !== String(postId));
-                renderProfileUserPosts();
-                renderFeed(posts);
-                showToast("Vidéo supprimée");
-            }
+            if (event) { event.preventDefault(); event.stopPropagation(); }
+            if (!currentUser?.authId) { showToast('Connecte-toi pour supprimer cette vidéo.'); return; }
+            const post = posts.find(p => String(p.id) === String(postId));
+            if (!post) { showToast('Vidéo introuvable dans ce profil. Actualise le profil.'); return; }
+            if (post.username !== currentUser.username) { showToast('Tu peux supprimer uniquement tes propres vidéos.'); return; }
+            const ok = await hypieDialog({title:'Supprimer la vidéo', message:'Voulez-vous vraiment supprimer cette vidéo ?', confirmText:'Supprimer'});
+            if (!ok) return;
+            const { data, error } = await sb.from('posts')
+                .update({ status: 'deleted' })
+                .eq('id', postId)
+                .eq('author_id', currentUser.authId)
+                .select('id');
+            if (error) { console.error('Suppression vidéo:', error); showToast('Suppression refusée : ' + error.message); return; }
+            if (!data || data.length === 0) { showToast('Aucune vidéo supprimée. Vérifie les droits RLS de posts.'); return; }
+            posts = posts.filter(p => String(p.id) !== String(postId));
+            renderProfileUserPosts();
+            renderFeed(posts);
+            showToast('Vidéo supprimée.');
         }
 
         async function editProfileInfo() {
             if (!currentUser) return;
-            
-            const newName = prompt("Nouveau nom complet :", currentUser.fullname);
-            if (newName !== null && newName.trim() !== '') {
-                const { error } = await sb.from('profiles').update({ full_name: newName.trim() }).eq('id', currentUser.authId);
-                if (error) { console.error(error); showToast('Modification non enregistrée.'); return; }
-                currentUser.fullname = newName.trim();
-                displayedUser.fullname = currentUser.fullname;
-                document.getElementById('profile-name').innerText = currentUser.fullname;
-                if (!currentUser.avatarUrl) {
-                    updateAvatarDisplay();
-                }
-                showToast("Informations mises à jour !");
-            }
+            const newName = await hypieDialog({title:'Modifier le profil', message:'Nouveau nom complet :', inputValue:currentUser.fullname || '', confirmText:'Enregistrer', prompt:true});
+            if (newName === null || !String(newName).trim()) return;
+            const { error } = await sb.from('profiles').update({ full_name: String(newName).trim() }).eq('id', currentUser.authId);
+            if (error) { console.error(error); showToast('Modification non enregistrée : '+error.message); return; }
+            currentUser.fullname = String(newName).trim();
+            displayedUser.fullname = currentUser.fullname;
+            document.getElementById('profile-name').innerText = currentUser.fullname;
+            if (!currentUser.avatarUrl) updateAvatarDisplay();
+            showToast('Informations mises à jour !');
         }
 
         // HYPIE MEDIA OPTIMIZER : images WebP + videos 720p when supported.
@@ -4084,12 +4093,15 @@
                 item.className = 'video-grid-item';
                 item.onclick = () => playProfileVideoInFeed(post.id);
                 
-                let deleteBtnHtml = isOwnProfile ? `<button class="delete-video-btn" onclick="deleteVideo(${post.id}, event)" title="Supprimer la vidéo">×</button>` : '';
-
-                item.innerHTML = `
-                    ${deleteBtnHtml}
-                    <video src="${post.videoUrl}#t=0.1" preload="metadata"></video>
-                `;
+                item.innerHTML = `<video src="${post.videoUrl}#t=0.1" preload="metadata"></video>`;
+                if (isOwnProfile) {
+                    const deleteBtn = document.createElement('button');
+                    deleteBtn.type = 'button'; deleteBtn.className = 'delete-video-btn';
+                    deleteBtn.title = 'Supprimer la vidéo'; deleteBtn.setAttribute('aria-label','Supprimer la vidéo');
+                    deleteBtn.textContent = '×';
+                    deleteBtn.addEventListener('click', (ev) => deleteVideo(post.id, ev));
+                    item.appendChild(deleteBtn);
+                }
                 grid.appendChild(item);
             });
         }
@@ -5449,7 +5461,7 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
 
         async function deleteAlbumImage(item) {
             if (!currentUser?.authId || item.created_by !== currentUser.authId) { showToast('Tu peux retirer uniquement tes propres photos.'); return; }
-            if (!confirm('Retirer cette photo de la banque HYPIE ?')) return;
+            if (!(await hypieDialog({title:'Retirer la photo', message:'Retirer cette photo de la banque HYPIE ?', confirmText:'Retirer'}))) return;
             const {error}=await sb.from('album_images').delete().eq('id',item.id);
             if(error){showToast('Suppression impossible : '+error.message);return;}
             await sb.storage.from('album').remove([item.image_path]);
@@ -6117,6 +6129,29 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
                 card.appendChild(heading); card.appendChild(meta);
                 if (session.details) { const details = document.createElement('small'); details.textContent = session.details; card.appendChild(details); }
                 list.appendChild(card);
+            });
+        }
+
+        function hypieDialog({title='HYPIE', message='', confirmText='OK', cancelText='Annuler', prompt=false, inputValue=''} = {}) {
+            return new Promise(resolve => {
+                const backdrop = document.createElement('div'); backdrop.className = 'hypie-dialog-backdrop';
+                const box = document.createElement('div'); box.className = 'hypie-dialog'; box.setAttribute('role','dialog'); box.setAttribute('aria-modal','true');
+                const h = document.createElement('h3'); h.textContent = title;
+                const p = document.createElement('p'); p.textContent = message;
+                box.append(h,p);
+                let input = null;
+                if (prompt) { input=document.createElement('input'); input.type='text'; input.value=inputValue; input.setAttribute('aria-label',message); box.appendChild(input); }
+                const actions=document.createElement('div'); actions.className='hypie-dialog-actions';
+                const cancel=document.createElement('button'); cancel.type='button'; cancel.textContent=cancelText;
+                const accept=document.createElement('button'); accept.type='button'; accept.className='primary'; accept.textContent=confirmText;
+                actions.append(cancel,accept); box.appendChild(actions); backdrop.appendChild(box); document.body.appendChild(backdrop);
+                const finish=value=>{backdrop.remove();resolve(value);};
+                cancel.addEventListener('click',()=>finish(prompt?null:false));
+                accept.addEventListener('click',()=>finish(prompt?input.value:true));
+                backdrop.addEventListener('click',e=>{if(e.target===backdrop)finish(prompt?null:false);});
+                const key=e=>{if(e.key==='Escape'){document.removeEventListener('keydown',key);finish(prompt?null:false);}else if(e.key==='Enter'&&prompt){document.removeEventListener('keydown',key);finish(input.value);}};
+                document.addEventListener('keydown',key);
+                if(input){input.focus();input.select();}else accept.focus();
             });
         }
 
