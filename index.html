@@ -1559,7 +1559,8 @@
     </div>
     <button type="button" class="sound-hint ui-element" id="sound-hint" onclick="unlockFeedSound()">🔇 Touche pour activer le son</button>
     <div class="search-overlay" id="search-overlay">
-     <input type="text" id="home-search-input" onkeyup="filterHomeFeed()" placeholder="🔍 Rechercher...">
+     <input type="text" id="home-search-input" oninput="filterHomeFeed()" placeholder="🔍 Rechercher une vidéo ou un utilisateur..." autocomplete="off">
+     <div id="home-user-search-results" class="user-search-results" style="display:none;position:relative;z-index:30;"></div>
     </div>
     <div class="feed-container" id="feed-container">
      <div class="empty-feed">
@@ -2421,6 +2422,8 @@
                 console.error('Chargement des challenges Supabase:', challengeLoadError);
                 showToast('Les défis n’ont pas pu être chargés. Vérifie les politiques RLS.');
             }
+            try { await loadAlbumImages(); } catch (albumError) { console.error('Chargement ALBUM:', albumError); }
+            try { await loadSkateSessions(); } catch (sessionError) { console.error('Chargement sessions:', sessionError); }
             initUserSession();
             showToast("Bienvenue !");
         }
@@ -3677,7 +3680,7 @@
                     renderChallenges();
                 });
             } else if (viewId === 'album-view') {
-                renderGamification();
+                loadAlbumImages().catch(err => { console.error('Chargement ALBUM:', err); showToast('Impossible de charger ALBUM.'); });
             }
         }
 
@@ -4229,20 +4232,51 @@
             }
         }
 
-        function filterHomeFeed() {
-            const query = document.getElementById('home-search-input').value.toLowerCase().trim();
-            if (query === '') {
+        let homeUserSearchTimer = null;
+        async function filterHomeFeed() {
+            const input = document.getElementById('home-search-input');
+            const query = (input?.value || '').toLowerCase().trim().replace(/^@/, '');
+            const resultBox = document.getElementById('home-user-search-results');
+            if (!query) {
                 renderFeed(posts);
+                if (resultBox) { resultBox.style.display = 'none'; resultBox.replaceChildren(); }
                 return;
             }
-
-            const filtered = posts.filter(p => 
-                p.description.toLowerCase().includes(query) || 
-                p.username.toLowerCase().includes(query) ||
-                (p.challengeTitle && p.challengeTitle.toLowerCase().includes(query))
-            );
-
-            renderFeed(filtered);
+            renderFeed(posts.filter(p =>
+                (p.description || '').toLowerCase().includes(query) ||
+                (p.username || '').toLowerCase().includes(query) ||
+                (p.challengeTitle || '').toLowerCase().includes(query)
+            ));
+            if (homeUserSearchTimer) clearTimeout(homeUserSearchTimer);
+            homeUserSearchTimer = setTimeout(async () => {
+                if (!currentUser?.authId || !resultBox) return;
+                try {
+                    const { data, error } = await sb.from('profiles')
+                        .select('id,username,full_name,avatar_url')
+                        .neq('id', currentUser.authId)
+                        .or(`username.ilike.%${query}%,full_name.ilike.%${query}%`)
+                        .limit(8);
+                    if (error) throw error;
+                    resultBox.replaceChildren();
+                    if (!data?.length) { resultBox.style.display = 'none'; return; }
+                    const heading = document.createElement('div');
+                    heading.textContent = 'Membres'; heading.style.cssText = 'padding:8px 10px;color:#aaa;font-size:11px;background:#171717;';
+                    resultBox.appendChild(heading);
+                    data.forEach(profile => {
+                        const btn = document.createElement('button'); btn.type = 'button';
+                        btn.className = 'user-search-item'; btn.style.cssText = 'width:100%;display:block;text-align:left;background:#202020;color:white;border:0;padding:10px;';
+                        btn.textContent = `${profile.full_name || profile.username} · @${profile.username}`;
+                        btn.addEventListener('click', () => {
+                            resultBox.style.display = 'none';
+                            document.getElementById('home-search-input').value = '';
+                            if (typeof openUserProfile === 'function') openUserProfile(profile.username);
+                            else { displayedUser = usersDB[profile.username] || { username: profile.username, fullname: profile.full_name || profile.username, avatarUrl: profile.avatar_url }; switchView('profile-view', navBtnFor('profile-view')); renderProfileView(); }
+                        });
+                        resultBox.appendChild(btn);
+                    });
+                    resultBox.style.display = 'block';
+                } catch (err) { console.error('Recherche utilisateurs:', err); }
+            }, 250);
         }
 
         function renderLiveStreamBanner() {
@@ -6033,7 +6067,7 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
 
         function openSkateSessions() {
             document.getElementById('skate-session-modal').classList.add('open');
-            renderSkateSessions();
+            loadSkateSessions().catch(err => { console.error('Sessions skate:', err); showToast('Impossible de charger les sessions.'); });
             markNoveltySeen(n => n.kind === 'skate');
         }
 
@@ -6041,8 +6075,15 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
             document.getElementById('skate-session-modal').classList.remove('open');
         }
 
-        function createSkateSession() {
-            if (!currentUser) { showToast("Connecte-toi pour proposer une session."); return; }
+        async function loadSkateSessions() {
+            const { data, error } = await sb.from('skate_sessions').select('*').order('created_at', { ascending: false }).limit(100);
+            if (error) throw error;
+            skateSessions = (data || []).map(row => ({ id: row.id, title: row.title, spot: row.spot, date: row.session_date, time: row.session_time, level: row.level, details: row.details, creator: row.creator_username, creator_id: row.creator_id }));
+            renderSkateSessions();
+        }
+
+        async function createSkateSession() {
+            if (!currentUser?.authId) { showToast("Connecte-toi pour proposer une session."); return; }
             const title = document.getElementById('session-title').value.trim();
             const spot = document.getElementById('session-spot').value.trim();
             const date = document.getElementById('session-date').value;
@@ -6052,9 +6093,13 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
             if (!title || !spot || !date || !time) { showToast("Renseigne le nom, le spot, la date et l'heure."); return; }
             const when = new Date(`${date}T${time}`);
             if (Number.isNaN(when.getTime()) || when.getTime() < Date.now() - 60000) { showToast("Choisis une date et une heure à venir."); return; }
-            skateSessions.unshift({ id: Date.now(), title, spot, date, time, level, details, creator: currentUser.username });
+            const { error } = await sb.from('skate_sessions').insert({
+                title, spot, session_date: date, session_time: time, level, details,
+                creator_id: currentUser.authId, creator_username: currentUser.username
+            });
+            if (error) { console.error('Publication session:', error); showToast('Publication impossible : ' + error.message); return; }
             ['session-title','session-spot','session-date','session-time','session-details'].forEach(id => document.getElementById(id).value = '');
-            renderSkateSessions();
+            await loadSkateSessions();
             pushNovelty('feed-view', 'skate');
             showToast("Session de skate publiée !");
         }
@@ -6065,8 +6110,7 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
             if (!skateSessions.length) { list.innerHTML = '<p style="font-size:12px;color:#888;">Aucune session pour le moment. Crée la première !</p>'; return; }
             list.innerHTML = '';
             skateSessions.forEach(session => {
-                const card = document.createElement('div');
-                card.className = 'session-card';
+                const card = document.createElement('div'); card.className = 'session-card';
                 const heading = document.createElement('strong'); heading.textContent = session.title;
                 const meta = document.createElement('small');
                 meta.textContent = `📍 ${session.spot} · 📅 ${session.date} à ${session.time} · Niveau : ${session.level} · par @${session.creator}`;
