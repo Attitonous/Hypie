@@ -2446,7 +2446,7 @@
             renderProfileView();
 
             renderFeed(posts);
-            renderChatList();
+            restoreLastChat();
             renderLiveStreamBanner();
             renderLiveMessages();
             renderChallenges();
@@ -4579,281 +4579,275 @@
             }
         }
 
-        function convPartners() {
-            if (!currentUser) return [];
-            const me = currentUser.username;
-            const set = new Set(currentUser.openChats || []);
-            dms.forEach(m => {
-                if (m.hiddenFor.includes(me)) return;
-                if (m.from === me) set.add(m.to);
-                else if (m.to === me) set.add(m.from);
-            });
-            return Array.from(set);
-        }
+        // ===== MESSAGERIE HYPIE — PERSISTANCE SUPABASE =====
+        let activeConversationId = null;
+        let activeChatChannel = null;
+        let chatRows = [];
+        let chatUnreadTotal = 0;
+        let chatSearchTimer = null;
 
-        function convMessages(other) {
-            if (!currentUser) return [];
-            const me = currentUser.username;
-            return dms.filter(m =>
-                !m.hiddenFor.includes(me) &&
-                ((m.from === me && m.to === other) || (m.from === other && m.to === me))
-            );
-        }
-
-        function unreadFrom(other) {
-            if (!currentUser) return 0;
-            return convMessages(other).filter(m => m.to === currentUser.username && !m.read).length;
-        }
-
-        function totalUnread() {
-            if (!currentUser) return 0;
-            return convPartners().reduce((sum, u) => sum + unreadFrom(u), 0);
-        }
-
-        function searchUsersForChat() {
+        async function searchUsersForChat() {
             const input = document.getElementById('new-chat-user');
-            const resultsContainer = document.getElementById('user-search-results');
-            const query = input.value.toLowerCase().trim().replace(/^@/, '');
+            const box = document.getElementById('user-search-results');
+            if (!input || !box) return;
+            const q = input.value.trim().replace(/^@/, '');
+            if (!q || !currentUser?.authId) { box.style.display = 'none'; return; }
 
-            if (query === '' || !currentUser) {
-                resultsContainer.style.display = 'none';
+            box.replaceChildren();
+            const loading = document.createElement('div');
+            loading.style.cssText = 'padding:10px;color:#888;font-size:12px;';
+            loading.textContent = 'Recherche…';
+            box.appendChild(loading);
+            box.style.display = 'block';
+
+            try {
+                const { data, error } = await sb.from('profiles')
+                    .select('id, username, full_name, avatar_url')
+                    .neq('id', currentUser.authId)
+                    .ilike('username', `%${q}%`)
+                    .limit(12);
+                if (error) throw error;
+                box.replaceChildren();
+                if (!data?.length) {
+                    const empty = document.createElement('div');
+                    empty.style.cssText = 'padding:10px;color:#888;font-size:12px;text-align:center;';
+                    empty.textContent = 'Aucun membre trouvé';
+                    box.appendChild(empty);
+                } else {
+                    data.forEach(profile => {
+                        const item = document.createElement('button');
+                        item.type = 'button';
+                        item.className = 'user-search-item';
+                        item.style.cssText = 'width:100%;border:0;background:transparent;color:#fff;text-align:left;';
+                        const label = document.createElement('div');
+                        label.style.cssText = 'font-size:13px;font-weight:bold;';
+                        label.textContent = profile.full_name || profile.username || 'Membre HYPIE';
+                        const handle = document.createElement('span');
+                        handle.className = 'chat-handle';
+                        handle.textContent = '@' + (profile.username || '');
+                        item.append(label, handle);
+                        item.addEventListener('click', async () => {
+                            input.value = '';
+                            box.style.display = 'none';
+                            await startChatWithUser(profile);
+                        });
+                        box.appendChild(item);
+                    });
+                }
+            } catch (error) {
+                console.error('[HYPIE chat] Recherche profils échouée:', error);
+                box.replaceChildren();
+                const err = document.createElement('div');
+                err.style.cssText = 'padding:10px;color:#ff8a8a;font-size:12px;';
+                err.textContent = 'Erreur de recherche : ' + (error.message || 'connexion Supabase');
+                box.appendChild(err);
+            }
+        }
+
+        async function startChatWithUser(profile) {
+            if (!currentUser?.authId || !profile?.id) {
+                showToast('Connecte-toi pour démarrer une discussion.');
                 return;
             }
-
-            const matchingUsers = Object.keys(usersDB).filter(u =>
-                u !== currentUser.username && !usersDB[u].banned &&
-                (u.toLowerCase().includes(query) || displayName(u).toLowerCase().includes(query))
-            );
-
-            resultsContainer.innerHTML = '';
-            if (matchingUsers.length === 0) {
-                const empty = document.createElement('div');
-                empty.style.cssText = 'padding:10px; font-size:12px; color:#666; text-align:center;';
-                empty.textContent = 'Aucun utilisateur trouvé';
-                resultsContainer.appendChild(empty);
-            } else {
-                matchingUsers.forEach(username => {
-                    const item = document.createElement('div');
-                    item.className = 'user-search-item';
-                    const label = document.createElement('div');
-                    label.style.cssText = 'font-size:13px; font-weight:bold;';
-                    label.appendChild(buildNameNode(username));
-                    const handle = document.createElement('span');
-                    handle.className = 'chat-handle';
-                    handle.textContent = '@' + username;
-                    label.appendChild(handle);
-                    item.appendChild(label);
-                    item.onclick = () => {
-                        startChatWithUser(username);
-                        input.value = '';
-                        resultsContainer.style.display = 'none';
-                    };
-                    resultsContainer.appendChild(item);
+            try {
+                showToast('Ouverture de la discussion…');
+                const { data: conversationId, error } = await sb.rpc('create_direct_conversation', {
+                    p_other_user: profile.id
                 });
-            }
-
-            resultsContainer.style.display = 'block';
-        }
-
-        function startChatWithUser(user) {
-            if (!currentUser) return;
-            if (!currentUser.openChats.includes(user)) currentUser.openChats.unshift(user);
-            renderChatList();
-            openChat(user);
-        }
-
-        function deleteChat(user, event) {
-            event.stopPropagation();
-            if (!currentUser) return;
-            if (confirm(`Voulez-vous vraiment supprimer la discussion avec ${displayName(user)} ?`)) {
-                const me = currentUser.username;
-                convMessages(user).forEach(m => m.hiddenFor.push(me));
-                currentUser.openChats = currentUser.openChats.filter(u => u !== user);
-                if (activeChatUser === user) closeChat();
-                renderChatList();
-                refreshNoveltyDots();
-                showToast("Discussion supprimée");
+                if (error) throw error;
+                const id = typeof conversationId === 'string' ? conversationId :
+                    (conversationId?.conversation_id || conversationId?.id || null);
+                if (!id) throw new Error('La fonction RPC n’a pas retourné d’identifiant de conversation.');
+                await loadChatList();
+                await openChat(profile.username, id);
+            } catch (error) {
+                console.error('[HYPIE chat] Création conversation échouée:', error);
+                showToast('Impossible de démarrer la discussion : ' + (error.message || 'erreur inconnue'));
             }
         }
 
-        function renderChatList() {
+        async function loadChatList() {
             const list = document.getElementById('chat-list');
-            list.innerHTML = '';
+            if (!list || !currentUser?.authId) return;
+            list.innerHTML = '<p style="text-align:center;color:#777;font-size:12px;padding:18px;">Chargement des discussions…</p>';
+            try {
+                const { data: memberships, error: memberError } = await sb.from('conversation_participants')
+                    .select('conversation_id,last_read_at')
+                    .eq('user_id', currentUser.authId);
+                if (memberError) throw memberError;
+                if (!memberships?.length) {
+                    chatRows = [];
+                    chatUnreadTotal = 0;
+                    list.innerHTML = '<p style="text-align:center;color:#666;font-size:12px;padding:20px;">Aucune discussion. Recherche un membre pour commencer.</p>';
+                    refreshNoveltyDots();
+                    return;
+                }
 
-            const partners = convPartners();
+                const ids = memberships.map(x => x.conversation_id);
+                const { data: participants, error: pError } = await sb.from('conversation_participants')
+                    .select('conversation_id,user_id').in('conversation_id', ids);
+                if (pError) throw pError;
+                const otherIds = [...new Set((participants || []).filter(x => x.user_id !== currentUser.authId).map(x => x.user_id))];
+                let profiles = [];
+                if (otherIds.length) {
+                    const result = await sb.from('profiles').select('id,username,full_name,avatar_url').in('id', otherIds);
+                    if (result.error) throw result.error;
+                    profiles = result.data || [];
+                }
+                const profileMap = Object.fromEntries(profiles.map(p => [p.id, p]));
+                const { data: conversations, error: cError } = await sb.from('conversations')
+                    .select('id,conversation_type,updated_at').in('id', ids).order('updated_at', { ascending: false });
+                if (cError) throw cError;
+                const { data: recentMessages, error: mError } = await sb.from('messages')
+                    .select('id,conversation_id,sender_id,content,message_type,created_at,is_deleted')
+                    .in('conversation_id', ids).eq('is_deleted', false)
+                    .order('created_at', { ascending: false }).limit(300);
+                if (mError) throw mError;
 
-            if (partners.length === 0) {
-                list.innerHTML = '<p style="text-align:center; color:#666; font-size:12px; padding:20px;">Aucune discussion en cours.</p>';
-                return;
-            }
+                const unreadResult = await sb.rpc('get_unread_by_conversation');
+                if (unreadResult.error) console.warn('[HYPIE chat] Compteur non lus:', unreadResult.error);
+                const unreadMap = {};
+                if (!unreadResult.error) (unreadResult.data || []).forEach(x => unreadMap[x.conversation_id] = Number(x.unread_count || 0));
+                chatUnreadTotal = Object.values(unreadMap).reduce((a, b) => a + b, 0);
 
-            const lastTs = u => {
-                const msgs = convMessages(u);
-                return msgs.length ? msgs[msgs.length - 1].ts : Number.MAX_SAFE_INTEGER;
-            };
-            partners.sort((a, b) => lastTs(b) - lastTs(a));
+                chatRows = (conversations || []).map(c => {
+                    const partner = (participants || []).find(x => x.conversation_id === c.id && x.user_id !== currentUser.authId);
+                    const profile = partner ? profileMap[partner.user_id] : null;
+                    const last = (recentMessages || []).find(m => m.conversation_id === c.id);
+                    return { id: c.id, username: profile?.username || 'membre', profile, last, unread: unreadMap[c.id] || 0, updated_at: c.updated_at };
+                }).filter(x => x.profile);
 
-            partners.forEach(user => {
-                const msgs = convMessages(user);
-                const last = msgs[msgs.length - 1];
-                const unread = unreadFrom(user);
-
-                const item = document.createElement('div');
-                item.className = 'chat-item' + (unread ? ' unread' : '');
-                item.onclick = () => openChat(user);
-
-                const content = document.createElement('div');
-                content.className = 'chat-item-content';
-
-                const avatar = document.createElement('div');
-                avatar.className = 'avatar';
-                applyAvatar(avatar, user);
-
-                const info = document.createElement('div');
-                info.className = 'chat-info';
-                const title = document.createElement('h5');
-                title.appendChild(buildNameNode(user));
-                const handle = document.createElement('span');
-                handle.className = 'chat-handle';
-                handle.textContent = '@' + user;
-                title.appendChild(handle);
-                const preview = document.createElement('p');
-                if (last) {
-                    preview.textContent = (last.from === currentUser.username ? 'Toi : ' : '') + (last.image ? ('📷 Photo' + (last.text ? ' · ' + last.text : '')) : last.text);
+                list.replaceChildren();
+                if (!chatRows.length) {
+                    list.innerHTML = '<p style="text-align:center;color:#666;font-size:12px;padding:20px;">Aucune discussion. Recherche un membre pour commencer.</p>';
                 } else {
-                    preview.textContent = 'Nouvelle discussion';
+                    chatRows.forEach(row => {
+                        const item = document.createElement('div');
+                        item.className = 'chat-item' + (row.unread ? ' unread' : '');
+                        item.addEventListener('click', () => openChat(row.username, row.id));
+                        const content = document.createElement('div'); content.className = 'chat-item-content';
+                        const avatar = document.createElement('div'); avatar.className = 'avatar';
+                        if (row.profile.avatar_url) avatar.style.backgroundImage = `url("${row.profile.avatar_url}")`;
+                        else avatar.textContent = (row.profile.username || '?').slice(0, 1).toUpperCase();
+                        const info = document.createElement('div'); info.className = 'chat-info';
+                        const title = document.createElement('h5'); title.textContent = row.profile.full_name || row.username;
+                        const handle = document.createElement('span'); handle.className = 'chat-handle'; handle.textContent = '@' + row.username;
+                        title.appendChild(handle);
+                        const preview = document.createElement('p');
+                        preview.textContent = row.last ? ((row.last.sender_id === currentUser.authId ? 'Toi : ' : '') + (row.last.content || '📎 Pièce jointe')) : 'Nouvelle discussion';
+                        info.append(title, preview); content.append(avatar, info); item.appendChild(content);
+                        if (row.unread) { const dot = document.createElement('span'); dot.className = 'chat-unread-dot'; dot.title = row.unread + ' message(s) non lu(s)'; item.appendChild(dot); }
+                        list.appendChild(item);
+                    });
                 }
-                info.append(title, preview);
-                content.append(avatar, info);
-                item.appendChild(content);
-
-                if (unread) {
-                    const dot = document.createElement('span');
-                    dot.className = 'chat-unread-dot';
-                    dot.title = unread + ' message(s) non lu(s)';
-                    item.appendChild(dot);
-                }
-
-                const del = document.createElement('button');
-                del.className = 'delete-chat-btn';
-                del.title = 'Supprimer la discussion';
-                del.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>';
-                del.onclick = (e) => deleteChat(user, e);
-                item.appendChild(del);
-
-                list.appendChild(item);
-            });
+                refreshNoveltyDots();
+            } catch (error) {
+                console.error('[HYPIE chat] Chargement conversations échoué:', error);
+                chatRows = [];
+                list.innerHTML = '<p style="color:#ff8a8a;font-size:12px;padding:16px;">Erreur de chargement : ' + escapeHtml(error.message || 'erreur Supabase') + '</p>';
+            }
         }
 
-        function openChat(username) {
-            if (!currentUser) return;
+        async function openChat(username, conversationId) {
+            if (!currentUser?.authId) return;
+            const row = chatRows.find(x => x.username === username && (!conversationId || x.id === conversationId));
+            activeConversationId = conversationId || row?.id;
+            if (!activeConversationId) { showToast('Conversation introuvable.'); return; }
             activeChatUser = username;
-            const me = currentUser.username;
-            dms.forEach(m => { if (m.from === username && m.to === me) m.read = true; });
-
-            const titleEl = document.getElementById('chat-target-user');
-            titleEl.innerHTML = '';
-            titleEl.appendChild(buildNameNode(username));
+            document.getElementById('chat-target-user').textContent = row?.profile?.full_name || username;
             document.getElementById('chat-target-handle').textContent = '@' + username;
-            document.getElementById('chat-input').placeholder = 'Message à ' + displayName(username) + '...';
-
-            renderMessages();
+            document.getElementById('chat-input').placeholder = 'Message à ' + username + '…';
             document.getElementById('chat-room').style.display = 'flex';
-            refreshNoveltyDots();
+            await loadConversationMessages();
+            const { error: readError } = await sb.rpc('mark_conversation_as_read', { p_conversation_id: activeConversationId });
+            if (readError) console.warn('[HYPIE chat] Marquage lu:', readError);
+            await loadChatList();
+            subscribeToActiveConversation();
+            try { sessionStorage.setItem('hypie_last_conversation', activeConversationId); } catch (_) {}
         }
 
-        function closeChat() {
-            clearChatAttachment();
-            document.getElementById('chat-room').style.display = 'none';
-            activeChatUser = null;
-            renderChatList();
-            refreshNoveltyDots();
-        }
-
-        function renderMessages() {
+        async function loadConversationMessages() {
             const container = document.getElementById('messages-container');
-            container.innerHTML = '';
-            if (!currentUser || !activeChatUser) return;
-
-            const msgs = convMessages(activeChatUser);
-            if (msgs.length === 0) {
-                const hint = document.createElement('p');
-                hint.style.cssText = 'color:#666; font-size:12px; text-align:center; margin-top:20px;';
-                hint.textContent = 'Aucun message. Écris le premier !';
-                container.appendChild(hint);
+            if (!activeConversationId || !container) return;
+            const requestedConversation = activeConversationId;
+            const { data, error } = await sb.from('messages')
+                .select('id,conversation_id,sender_id,content,message_type,created_at,is_deleted')
+                .eq('conversation_id', requestedConversation).eq('is_deleted', false)
+                .order('created_at', { ascending: true }).limit(300);
+            if (error) {
+                console.error('[HYPIE chat] Lecture messages échouée:', error);
+                container.textContent = 'Impossible de charger les messages : ' + error.message;
                 return;
             }
-
-            msgs.forEach(m => {
-                const isMine = m.from === currentUser.username;
-                const msg = document.createElement('div');
-                msg.className = 'message' + (isMine ? ' mine' : '');
-
-                const author = document.createElement('div');
-                author.className = 'msg-author';
-                author.appendChild(buildNameNode(m.from));
-                const time = document.createElement('span');
-                time.textContent = ' · ' + new Date(m.ts).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
-                author.appendChild(time);
-
+            if (activeConversationId !== requestedConversation) return;
+            container.replaceChildren();
+            if (!data?.length) {
+                const hint = document.createElement('p');
+                hint.style.cssText = 'color:#666;font-size:12px;text-align:center;margin-top:20px;';
+                hint.textContent = 'Aucun message. Écris le premier !';
+                container.appendChild(hint); return;
+            }
+            data.forEach(m => {
+                const el = document.createElement('div');
+                el.className = 'message' + (m.sender_id === currentUser.authId ? ' mine' : '');
                 const body = document.createElement('div');
-                if (m.image) {
-                    const img = document.createElement('img');
-                    img.className = 'msg-image';
-                    img.src = m.image;
-                    img.alt = 'Photo envoyée';
-                    img.onclick = () => openImageViewer(m.image);
-                    body.appendChild(img);
-                }
-                if (m.text) {
-                    const textNode = document.createElement('div');
-                    if (m.image) textNode.style.marginTop = '6px';
-                    appendLinkified(textNode, m.text);
-                    body.appendChild(textNode);
-                }
-                if (isMine && m.read) {
-                    const receipt = document.createElement('small');
-                    receipt.textContent = 'vu';
-                    receipt.style.cssText = 'display:block;text-align:right;font-size:10px;color:#a3e635;margin-top:4px;';
-                    msg.append(author, body, receipt);
-                } else {
-                    msg.append(author, body);
-                }
-
-                container.appendChild(msg);
+                if (m.content) appendLinkified(body, m.content); else body.textContent = 'Pièce jointe';
+                const time = document.createElement('small');
+                time.style.cssText = 'display:block;font-size:10px;opacity:.65;margin-top:4px;';
+                time.textContent = new Date(m.created_at).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+                el.append(body, time); container.appendChild(el);
             });
-
             container.scrollTop = container.scrollHeight;
         }
+
+        function subscribeToActiveConversation() {
+            if (activeChatChannel) { sb.removeChannel(activeChatChannel); activeChatChannel = null; }
+            if (!activeConversationId) return;
+            const subscribedId = activeConversationId;
+            activeChatChannel = sb.channel('hypie-chat-' + subscribedId)
+                .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: 'conversation_id=eq.' + subscribedId }, async payload => {
+                    if (activeConversationId !== subscribedId) return;
+                    await loadConversationMessages();
+                    if (payload.new.sender_id !== currentUser?.authId) await sb.rpc('mark_conversation_as_read', { p_conversation_id: subscribedId });
+                    await loadChatList();
+                }).subscribe(status => {
+                    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') console.warn('[HYPIE chat] Realtime:', status);
+                });
+        }
+
+        async function closeChat() {
+            clearChatAttachment();
+            if (activeChatChannel) { await sb.removeChannel(activeChatChannel); activeChatChannel = null; }
+            activeConversationId = null;
+            try { sessionStorage.removeItem('hypie_last_conversation'); } catch (_) {}
+            document.getElementById('chat-room').style.display = 'none';
+            activeChatUser = null;
+            await loadChatList();
+        }
+
+        function renderChatList() { loadChatList(); }
+        function renderMessages() { loadConversationMessages(); }
+        function totalUnread() { return Number(chatUnreadTotal || 0); }
 
         /* --- LIENS & PHOTOS DANS LA MESSAGERIE --- */
         let pendingChatImage = null;
         const CHAT_IMAGE_MAX_SIDE = 1280;
 
-        // Transforme les URL en liens cliquables (http/https uniquement), sans jamais injecter de HTML.
         function appendLinkified(container, text) {
             const urlRegex = /((?:https?:\/\/|www\.)[^\s<]+)/gi;
-            let last = 0;
-            let match;
+            let last = 0, match;
             while ((match = urlRegex.exec(text)) !== null) {
                 let url = match[0];
-                // On laisse la ponctuation finale hors du lien.
                 const trailing = url.match(/[.,;:!?)\]]+$/);
                 if (trailing) url = url.slice(0, -trailing[0].length);
                 if (match.index > last) container.appendChild(document.createTextNode(text.slice(last, match.index)));
                 const href = /^www\./i.test(url) ? 'https://' + url : url;
                 try {
                     const parsed = new URL(href);
-                    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('proto');
-                    const a = document.createElement('a');
-                    a.href = parsed.href;
-                    a.target = '_blank';
-                    a.rel = 'noopener noreferrer nofollow';
-                    a.textContent = url;
-                    container.appendChild(a);
-                } catch (e) {
-                    container.appendChild(document.createTextNode(url));
-                }
+                    if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('proto');
+                    const a = document.createElement('a'); a.href = parsed.href; a.target = '_blank';
+                    a.rel = 'noopener noreferrer nofollow'; a.textContent = url; container.appendChild(a);
+                } catch (e) { container.appendChild(document.createTextNode(url)); }
                 if (trailing) container.appendChild(document.createTextNode(trailing[0]));
                 last = match.index + match[0].length;
             }
@@ -4861,75 +4855,64 @@
         }
 
         function handleChatPhoto(event) {
-            const input = event.target;
-            const file = input.files && input.files[0];
-            input.value = '';
+            const file = event.target.files?.[0]; event.target.value = '';
             if (!file) return;
-            if (!file.type.startsWith('image/')) { showToast("Choisis une image (JPG, PNG, WebP…)."); return; }
-            if (file.size > 15 * 1024 * 1024) { showToast("Photo trop lourde (15 Mo maximum)."); return; }
-            const reader = new FileReader();
-            reader.onerror = () => showToast("Impossible de lire cette photo.");
-            reader.onload = () => {
-                const img = new Image();
-                img.onerror = () => showToast("Format d'image non pris en charge.");
-                img.onload = () => {
-                    // Réduction + compression pour garder la messagerie légère.
-                    const ratio = Math.min(1, CHAT_IMAGE_MAX_SIDE / Math.max(img.width, img.height));
-                    const canvas = document.createElement('canvas');
-                    canvas.width = Math.max(1, Math.round(img.width * ratio));
-                    canvas.height = Math.max(1, Math.round(img.height * ratio));
-                    const ctx = canvas.getContext('2d');
-                    ctx.fillStyle = '#fff';
-                    ctx.fillRect(0, 0, canvas.width, canvas.height);
-                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                    pendingChatImage = canvas.toDataURL('image/jpeg', 0.82);
-                    document.getElementById('chat-attach-thumb').src = pendingChatImage;
-                    document.getElementById('chat-attach-preview').classList.add('show');
-                    document.getElementById('chat-input').focus();
-                };
-                img.src = reader.result;
-            };
-            reader.readAsDataURL(file);
+            showToast('Les photos en messagerie seront activées après configuration du stockage privé messages.');
         }
-
         function clearChatAttachment() {
             pendingChatImage = null;
-            document.getElementById('chat-attach-preview').classList.remove('show');
-            document.getElementById('chat-attach-thumb').removeAttribute('src');
+            document.getElementById('chat-attach-preview')?.classList.remove('show');
+            document.getElementById('chat-attach-thumb')?.removeAttribute('src');
         }
-
         function openImageViewer(src) {
             document.getElementById('image-viewer-img').src = src;
             document.getElementById('image-viewer').classList.add('open');
         }
-
         function closeImageViewer() {
             document.getElementById('image-viewer').classList.remove('open');
             document.getElementById('image-viewer-img').removeAttribute('src');
         }
 
-        function sendMessage() {
+        async function sendMessage() {
             const input = document.getElementById('chat-input');
-            const val = input.value.trim();
-            if ((val !== '' || pendingChatImage) && activeChatUser && currentUser) {
-                dms.push({
-                    id: ++dmSeq,
-                    from: currentUser.username,
-                    to: activeChatUser,
-                    text: val,
-                    image: pendingChatImage || null,
-                    ts: Date.now(),
-                    read: false,
-                    hiddenFor: []
+            const content = input.value.trim();
+            if (!currentUser?.authId || !activeConversationId || !content) {
+                if (!content) showToast('Écris un message avant d’envoyer.');
+                return;
+            }
+            const button = document.querySelector('#chat-room .chat-input-area button:last-child');
+            if (button) button.disabled = true;
+            try {
+                const { error } = await sb.from('messages').insert({
+                    conversation_id: activeConversationId,
+                    sender_id: currentUser.authId,
+                    content,
+                    message_type: 'text'
                 });
-                if (!currentUser.openChats.includes(activeChatUser)) currentUser.openChats.unshift(activeChatUser);
-                clearChatAttachment();
-                renderMessages();
+                if (error) throw error;
                 input.value = '';
+                await loadConversationMessages();
+                await loadChatList();
+            } catch (error) {
+                console.error('[HYPIE chat] Envoi message échoué:', error);
+                showToast('Message non envoyé : ' + (error.message || 'erreur Supabase'));
+            } finally {
+                if (button) button.disabled = false;
             }
         }
 
-        /* --- NOTIFICATIONS SUPABASE DU COMPTE --- */
+        // Réouverture de la dernière conversation après actualisation, si l'utilisateur en est toujours membre.
+        async function restoreLastChat() {
+            let savedId = null;
+            try { savedId = sessionStorage.getItem('hypie_last_conversation'); } catch (_) {}
+            if (!savedId || !currentUser?.authId) return;
+            await loadChatList();
+            const row = chatRows.find(x => x.id === savedId);
+            if (row) await openChat(row.username, row.id);
+            else { try { sessionStorage.removeItem('hypie_last_conversation'); } catch (_) {} }
+        }
+
+                /* --- NOTIFICATIONS SUPABASE DU COMPTE --- */
         async function loadSupabaseNotifications() {
             const list = document.getElementById('news-list');
             if (!list || !currentUser || !currentUser.authId) return;
