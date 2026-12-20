@@ -4658,8 +4658,8 @@
                 const id = typeof conversationId === 'string' ? conversationId :
                     (conversationId?.conversation_id || conversationId?.id || null);
                 if (!id) throw new Error('La fonction RPC n’a pas retourné d’identifiant de conversation.');
-                await loadChatList();
-                await openChat(profile.username, id);
+                openChat(profile.username || 'membre', id, profile);
+                loadChatList();
             } catch (error) {
                 console.error('[HYPIE chat] Création conversation échouée:', error);
                 showToast('Impossible de démarrer la discussion : ' + (error.message || 'erreur inconnue'));
@@ -4748,22 +4748,26 @@
             }
         }
 
-        async function openChat(username, conversationId) {
+        async function openChat(username, conversationId, suppliedProfile = null) {
             if (!currentUser?.authId) return;
             const row = chatRows.find(x => x.username === username && (!conversationId || x.id === conversationId));
-            activeConversationId = conversationId || row?.id;
-            if (!activeConversationId) { showToast('Conversation introuvable.'); return; }
+            const targetId = conversationId || row?.id;
+            if (!targetId) { showToast('Conversation introuvable.'); return; }
+            activeConversationId = targetId;
             activeChatUser = username;
-            document.getElementById('chat-target-user').textContent = row?.profile?.full_name || username;
+            const profile = suppliedProfile || row?.profile;
+            document.getElementById('chat-target-user').textContent = profile?.full_name || username;
             document.getElementById('chat-target-handle').textContent = '@' + username;
             document.getElementById('chat-input').placeholder = 'Message à ' + username + '…';
             document.getElementById('chat-room').style.display = 'flex';
-            await loadConversationMessages();
-            const { error: readError } = await sb.rpc('mark_conversation_as_read', { p_conversation_id: activeConversationId });
-            if (readError) console.warn('[HYPIE chat] Marquage lu:', readError);
-            await loadChatList();
+            const container = document.getElementById('messages-container');
+            if (container) container.innerHTML = '<p style="color:#777;text-align:center;font-size:12px;margin-top:20px;">Chargement des messages…</p>';
+            try { sessionStorage.setItem('hypie_last_conversation', targetId); } catch (_) {}
             subscribeToActiveConversation();
-            try { sessionStorage.setItem('hypie_last_conversation', activeConversationId); } catch (_) {}
+            sb.rpc('mark_conversation_as_read', { p_conversation_id: targetId })
+                .then(({error}) => { if (error) console.warn('[HYPIE chat] Marquage lu:', error); });
+            loadChatList();
+            await loadConversationMessages();
         }
 
         async function loadConversationMessages() {
@@ -4773,7 +4777,7 @@
             const { data, error } = await sb.from('messages')
                 .select('id,conversation_id,sender_id,content,message_type,created_at,is_deleted')
                 .eq('conversation_id', requestedConversation).eq('is_deleted', false)
-                .order('created_at', { ascending: true }).limit(300);
+                .order('created_at', { ascending: false }).limit(50);
             if (error) {
                 console.error('[HYPIE chat] Lecture messages échouée:', error);
                 container.textContent = 'Impossible de charger les messages : ' + error.message;
@@ -4787,7 +4791,7 @@
                 hint.textContent = 'Aucun message. Écris le premier !';
                 container.appendChild(hint); return;
             }
-            data.forEach(m => {
+            data.reverse().forEach(m => {
                 const el = document.createElement('div');
                 el.className = 'message' + (m.sender_id === currentUser.authId ? ' mine' : '');
                 const body = document.createElement('div');
