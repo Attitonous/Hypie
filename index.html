@@ -2446,6 +2446,9 @@
             renderProfileView();
 
             renderFeed(posts);
+            // Charge la liste des discussions dès l'ouverture de session,
+            // même lorsqu'aucune conversation précédente n'est mémorisée.
+            loadChatList();
             restoreLastChat();
             renderLiveStreamBanner();
             renderLiveMessages();
@@ -4978,6 +4981,8 @@
                     clearChatAttachment();
                 }
                 input.value = '';
+                // Un seul rafraîchissement après l'envoi complet. Realtime ignore
+                // les INSERT de l'expéditeur pour éviter le clignotement.
                 await loadConversationMessages();
                 loadChatList();
             } catch (error) {
