@@ -1783,20 +1783,21 @@
     </div>
     <div id="news-list"></div>
    </div>
-   <div id="gamification-view" class="view">
+   <div id="album-view" class="view">
     <div style="padding:18px 14px 90px;">
-     <h2 style="margin:8px 0 5px;">🎮 HYPIE Gamification</h2>
-     <p style="font-size:12px;color:#aaa;margin:0 0 16px;">Défis, missions et activités proposés par l'administration.</p>
-     <div id="gamification-admin-form" style="display:none;background:#151515;border:1px solid #333;border-radius:12px;padding:12px;margin-bottom:16px;">
-      <strong>📣 Publication administrateur</strong>
-      <input id="game-post-title" class="session-input" maxlength="70" placeholder="Titre de l'activité" style="margin-top:10px;">
-      <textarea id="game-post-text" class="session-input" maxlength="500" rows="3" placeholder="Décris le jeu, la mission ou le défi…" style="margin-top:8px;"></textarea>
-      <input id="game-post-reward" class="session-input" type="number" min="0" step="0.0001" placeholder="Récompense éventuelle (HYPEE, facultatif)" style="margin-top:8px;">
-      <input id="game-post-stake" class="session-input" type="number" min="0" step="0.0001" placeholder="Gage pour se lancer (HYPEE, 0 = gratuit)" style="margin-top:8px;">
-      <button type="button" class="challenge-btn" onclick="publishGamificationPost()" style="margin-top:10px;">＋ Publier l'activité</button>
+     <h2 style="margin:8px 0 5px;">🖼️ ALBUM</h2>
+     <p style="font-size:12px;color:#aaa;margin:0 0 16px;">La banque d’images HYPIE · inspirations, spots et culture skate.</p>
+     <div id="album-admin-form" style="display:none;background:#151515;border:1px solid #333;border-radius:12px;padding:12px;margin-bottom:16px;">
+      <strong>＋ Ajouter à la banque d’images</strong>
+      <input id="album-image-title" class="session-input" maxlength="90" placeholder="Titre de l’image" style="margin-top:10px;">
+      <input id="album-image-category" class="session-input" maxlength="50" placeholder="Album / catégorie (ex. Spots, Tricks, Events)" style="margin-top:8px;">
+      <textarea id="album-image-description" class="session-input" maxlength="400" rows="2" placeholder="Description (facultatif)" style="margin-top:8px;"></textarea>
+      <input id="album-image-files" class="session-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple style="margin-top:8px;">
+      <button type="button" class="challenge-btn" onclick="uploadAlbumImages()" style="margin-top:10px;">＋ Publier les images</button>
+      <p style="font-size:11px;color:#999;margin:8px 0 0;">Publication réservée à l’administration. Images JPG, PNG, WEBP ou GIF · 10 Mo maximum par image.</p>
      </div>
-     <div id="gamification-list" aria-live="polite"></div>
-     <div id="gamification-admin-submissions" style="display:none;margin-top:22px;"><h3 style="font-size:15px;">📥 Édits reçus</h3><div id="gamification-edits-list"></div></div>
+     <div id="album-category-list" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;"></div>
+     <div id="album-image-grid" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;" aria-live="polite"></div>
     </div>
    </div>
    <div id="gamification-edit-modal" class="session-modal" role="dialog" aria-modal="true" aria-labelledby="gamification-edit-title">
@@ -1885,9 +1886,9 @@
      </svg>
      Défis
     </button>
-    <button class="nav-item" onclick="switchView('gamification-view', this)"><i class="novelty-dot" id="dot-gamification"></i>
-     <svg viewBox="0 0 24 24"><path d="M12 2 2 7v10l10 5 10-5V7L12 2zm0 2.2L18 7l-6 3-6-3 6-2.8zM4 8.6l7 3.5v7.1l-7-3.5V8.6zm9 10.6v-7.1l7-3.5v7.1l-7 3.5z"/></svg>
-     Jeux
+    <button class="nav-item" onclick="switchView('album-view', this)"><i class="novelty-dot" id="dot-album"></i>
+     <svg viewBox="0 0 24 24"><path d="M21 19V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2zM8.5 8A1.5 1.5 0 1 1 8.5 5a1.5 1.5 0 0 1 0 3zM5 18l4.5-6 3 4 2.5-3 4 5H5z"/></svg>
+     Album
     </button>
     <button class="nav-item" onclick="switchView('shop-view', this)"><i class="novelty-dot" id="dot-shop"></i>
      <svg viewBox="0 0 24 24">
@@ -2083,7 +2084,7 @@
             setDot('dot-feed', hasNovelty(n => n.tab === 'feed-view'));
             setDot('dot-challenges', hasNovelty(n => n.tab === 'challenges-view'));
             setDot('dot-shop', hasNovelty(n => n.tab === 'shop-view'));
-            setDot('dot-gamification', hasNovelty(n => n.tab === 'gamification-view')); 
+            setDot('dot-album', hasNovelty(n => n.tab === 'album-view')); 
             setDot('dot-profile', hasNovelty(n => n.tab === 'profile-view'));
             setDot('dot-chat', totalUnread() > 0);
             setDot('dot-news-btn', hasNovelty(n => n.kind === 'news'));
@@ -3643,7 +3644,7 @@
             
             document.getElementById(viewId).classList.add('active');
             if (btnElement) btnElement.classList.add('active');
-            if (viewId === 'challenges-view' || viewId === 'shop-view' || viewId === 'gamification-view') {
+            if (viewId === 'challenges-view' || viewId === 'shop-view' || viewId === 'album-view') {
                 markNoveltySeen(n => n.tab === viewId);
             } else if (viewId === 'profile-view' && currentUser && displayedUser && displayedUser.username === currentUser.username) {
                 markNoveltySeen(n => n.tab === 'profile-view' && n.kind !== 'order');
@@ -3671,7 +3672,7 @@
                     showToast('Impossible d’actualiser les défis.');
                     renderChallenges();
                 });
-            } else if (viewId === 'gamification-view') {
+            } else if (viewId === 'album-view') {
                 renderGamification();
             }
         }
@@ -5320,6 +5321,88 @@ Cette opération sera enregistrée dans l’historique et ne pourra pas être an
                 reject.onclick = () => { if (!requireAdmin()) return; r.status='rejected'; renderAdminBalances(); };
                 actions.append(approve, reject); card.append(title, meta, actions); box.appendChild(card);
             });
+        }
+
+        // ===== ALBUM : banque d'images HYPIE =====
+        let albumImages = [];
+        let activeAlbumCategory = 'Tout';
+
+        async function loadAlbumImages() {
+            const grid = document.getElementById('album-image-grid');
+            const form = document.getElementById('album-admin-form');
+            if (form) form.style.display = currentUser?.isAdmin ? 'block' : 'none';
+            if (grid) grid.innerHTML = '<p style="color:#999;font-size:12px;">Chargement de la banque d’images…</p>';
+            const { data, error } = await sb.from('album_images').select('*').eq('is_published', true).order('created_at', { ascending: false });
+            if (error) {
+                console.error('Chargement ALBUM:', error);
+                if (grid) grid.innerHTML = '<p style="color:#ff9b9b;font-size:12px;">Impossible de charger ALBUM. Vérifie la configuration Supabase.</p>';
+                return;
+            }
+            albumImages = data || [];
+            renderAlbumImages();
+        }
+
+        function renderAlbumImages() {
+            const grid = document.getElementById('album-image-grid');
+            const cats = document.getElementById('album-category-list');
+            if (!grid || !cats) return;
+            const categories = ['Tout', ...new Set(albumImages.map(x => x.category || 'Divers'))];
+            cats.innerHTML = '';
+            categories.forEach(cat => {
+                const b = document.createElement('button'); b.type = 'button'; b.textContent = cat;
+                b.className = 'challenge-btn'; b.style.cssText = `padding:7px 12px;font-size:11px;${activeAlbumCategory===cat?'':'background:#222;opacity:.75;'}`;
+                b.onclick = () => { activeAlbumCategory = cat; renderAlbumImages(); };
+                cats.appendChild(b);
+            });
+            grid.innerHTML = '';
+            const rows = activeAlbumCategory === 'Tout' ? albumImages : albumImages.filter(x => (x.category || 'Divers') === activeAlbumCategory);
+            if (!rows.length) { grid.innerHTML = '<p style="grid-column:1/-1;text-align:center;color:#888;font-size:12px;padding:25px;">Aucune image dans cet album pour le moment.</p>'; return; }
+            rows.forEach(item => {
+                const card = document.createElement('article'); card.style.cssText = 'background:#151515;border:1px solid #292929;border-radius:12px;overflow:hidden;';
+                const img = document.createElement('img'); img.src = item.image_url; img.alt = item.title || 'Image HYPIE'; img.loading = 'lazy'; img.style.cssText = 'width:100%;aspect-ratio:1/1;object-fit:cover;display:block;cursor:pointer;'; img.onclick = () => { const viewer=document.getElementById('image-viewer'); const target=document.getElementById('image-viewer-img'); if(viewer&&target){target.src=item.image_url;viewer.style.display='flex';} };
+                const info = document.createElement('div'); info.style.cssText = 'padding:9px;';
+                const title = document.createElement('strong'); title.textContent = item.title || 'Sans titre'; title.style.cssText = 'font-size:12px;display:block;';
+                const cat = document.createElement('small'); cat.textContent = item.category || 'Divers'; cat.style.cssText = 'color:#aaa;font-size:10px;';
+                info.append(title, cat);
+                if (item.description) { const desc=document.createElement('p'); desc.textContent=item.description; desc.style.cssText='font-size:11px;color:#bbb;margin:6px 0 0;'; info.appendChild(desc); }
+                if (currentUser?.isAdmin) { const del=document.createElement('button'); del.type='button'; del.className='admin-btn danger'; del.textContent='Supprimer'; del.style.cssText='margin-top:8px;width:100%;'; del.onclick=()=>deleteAlbumImage(item); info.appendChild(del); }
+                card.append(img,info); grid.appendChild(card);
+            });
+        }
+
+        async function uploadAlbumImages() {
+            if (!currentUser?.isAdmin) { showToast('Réservé à l’administration.'); return; }
+            const input=document.getElementById('album-image-files'); const files=Array.from(input?.files || []);
+            if (!files.length) { showToast('Sélectionne au moins une image.'); return; }
+            const title=document.getElementById('album-image-title').value.trim();
+            const category=document.getElementById('album-image-category').value.trim() || 'Divers';
+            const description=document.getElementById('album-image-description').value.trim();
+            const button=document.querySelector('#album-admin-form button'); button.disabled=true;
+            let successes=0;
+            try {
+                for (const file of files) {
+                    if (!/^image\/(jpeg|png|webp|gif)$/.test(file.type) || file.size>10*1024*1024) throw new Error('Format non accepté ou image supérieure à 10 Mo.');
+                    const ext=(file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g,'');
+                    const path=`${currentUser.authId}/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+                    const {data:uploaded,error:uploadError}=await sb.storage.from('album').upload(path,file,{contentType:file.type,upsert:false,cacheControl:'3600'});
+                    if(uploadError) throw uploadError;
+                    const {data:urlData}=sb.storage.from('album').getPublicUrl(uploaded.path);
+                    const {error:insertError}=await sb.from('album_images').insert({title:title || file.name,category,description,image_path:uploaded.path,image_url:urlData.publicUrl,created_by:currentUser.authId,is_published:true});
+                    if(insertError) { await sb.storage.from('album').remove([uploaded.path]); throw insertError; }
+                    successes++;
+                }
+                input.value=''; document.getElementById('album-image-title').value=''; document.getElementById('album-image-description').value='';
+                showToast(`${successes} image(s) ajoutée(s) à ALBUM.`); await loadAlbumImages();
+            } catch(error) { console.error('Publication ALBUM:',error); showToast('Envoi impossible : '+(error.message || 'erreur Supabase')); }
+            finally { button.disabled=false; }
+        }
+
+        async function deleteAlbumImage(item) {
+            if (!currentUser?.isAdmin || !confirm('Supprimer cette image de la banque HYPIE ?')) return;
+            const {error}=await sb.from('album_images').delete().eq('id',item.id);
+            if(error){showToast('Suppression impossible : '+error.message);return;}
+            await sb.storage.from('album').remove([item.image_path]);
+            albumImages=albumImages.filter(x=>x.id!==item.id); renderAlbumImages(); showToast('Image supprimée.');
         }
 
         function renderGamification() {
